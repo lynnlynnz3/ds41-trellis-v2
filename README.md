@@ -144,7 +144,14 @@ CUDA_VISIBLE_DEVICES=0 python3 encoder/encode_from_bitmap.py \
 | **`6× V100 16GB + 2× RTX 3090 24GB` (`144 GiB` VRAM, EP + Overlap)** | **100% Zero-SSD Multi-GPU EP + Shared-Expert Overlap** + **Host-DRAM Engram** (`0.000 GB` SSD) | **`35.54 tok/s`** | **`41.20 tok/s`** | **`111.4–263.5 tok/s`** | `< 4 MiB` |
 | **`4× V100 32GB` (`128 GiB` HBM2, EP + Overlap)** | **100% Zero-SSD Multi-GPU EP** (`384/384`) + **Host-DRAM Engram** (`0.000 GB` SSD) | *(Same `sm_70` EP + DRAM Engram path; target hardware not on-site)* | — | — | `0 B` |
 
-*(Quick 3-probe next-token sanity vs 4-bit MXFP4 Lossless: Top-1 match `3/3 (100%)`, Mean approx KL `0.2047` on GB10 / `0.2143` on 8-GPU EP.)*
+### C. 48-Probe Multi-Domain Accuracy vs Official 4-bit MXFP4 Lossless (`DeepSeek-V4.1-Flash-1214`, `n_probs=64`)
+
+| Target vs Official 4-bit MXFP4 Lossless | Top-1 Match | Top-5 Containment | Top-10 Containment | Mean KL (`nats`) | Median KL (`nats`) |
+|---|---:|---:|---:|---:|---:|
+| **`1× DGX Spark` (`GB10`, `106.79 GiB`)** | **`40/48` (`83.3%`)** | **`48/48` (`100.0%`)** | **`48/48` (`100.0%`)** | `0.3422` | **`0.1172`** |
+| **`6× V100 + 2× 3090` (8-GPU EP, `106.79 GiB`)** | **`39/48` (`81.2%`)** | **`48/48` (`100.0%`)** | **`48/48` (`100.0%`)** | `0.3358` | **`0.1150`** |
+
+*(6 domains × 8 probes: `math` Top-1 `8/8 (100%)`, `jp_nuance` `7/8`, `jp_logic` `7/8`, `code` `7/8`, `systems` `6/8`, `clinical_sci` `5/8`; 5 of 8 Top-1 differences are Markdown bold `**`/whitespace style variants. GB10 vs 8-GPU EP cross-hardware agreement: Top-1 `47/48 (97.9%)`, Top-5 `48/48`, Mean KL `0.0086`.)*
 
 ---
 
