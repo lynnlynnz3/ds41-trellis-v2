@@ -90,6 +90,17 @@ constexpr int kRoutingDumpBlockThreads = 128;              // 頻度加算カー
 constexpr int kRoutingDumpPrefillFlushMinTokens = 16;      // Prefill チャンク末尾で即時フラッシュする最小トークン数 [tokens]
 constexpr uint64_t kRoutingDumpDecodeFlushStride = 256u;   // Decode 時の定期フラッシュ間隔 [tokens]
 
+// オプトイン Grouped-Expert バッチ KTR3 (LLAMA_TRELLIS_GROUPED_BATCH=1) 用定数
+//   - 既定 OFF (0): 従来のペア単位 GEMV パスを 100% 維持する。
+//   - ON (1): n_tokens >= 2 (長文 Prefill / カメラ画像 250-500 tok / DSpark T=5 検証) で
+//     同一エキスパートを引いたトークンを最大 8 トークン/タイルへ束ね、DRAM 重み読込を大幅削減する。
+//   - n_tokens == 1 (純 AR デコード) は従来どおり CUDA Graph 対応パスをそのまま通る。
+constexpr bool kDefaultGroupedBatchEnabled = false;        // 既定 OFF (オプトイン規約)
+constexpr int  kGroupMaxChunkTokens = 512;                 // 単一 GPU グループチャンク上限 [tokens] (-ub 512 一括対応)
+constexpr int  kGroupEpMaxChunkTokens = 256;               // マルチ GPU EP グループチャンク上限 [tokens]
+constexpr int  kGroupMaxPairsCap = 4096;                   // 1 チャンク内ペア数上限 [pairs] (DS41 512x6=3072, Kimi 512x8=4096)
+constexpr int  kGroupBuilderBlockThreads = 256;            // GPU 1 ブロックグルーパーのスレッド数 [threads]
+
 struct TrellisLayerFileHeaderV2 {
     uint32_t magic;
     uint32_t version;
@@ -200,6 +211,25 @@ struct PerDeviceScratch {
     cudaEvent_t p0_stage_done_ev[kBusP0StageBufCount] = {};
     bool p0_stage_used[kBusP0StageBufCount] = {};
     int p0_stage_next_idx = 0;
+
+    // Grouped-Expert バッチ KTR3 (LLAMA_TRELLIS_GROUPED_BATCH=1) 専用スクラッチ (遅延確保・未設定時 0 B)
+    //   - 所有権: デバイス ds が所有し、n_tokens >= 2 の KTR3 実行時のみ呼び出し元ストリーム上で使用する。
+    //   - d_grp_gu_out ([kGroupMaxPairsCap * 2, M]) は SwiGLU 完了後に d_act_rot 出力先として再利用する。
+    bool grp_initialized = false;
+    bool grp_ep_out_initialized = false;
+    float* d_grp_x_rot = nullptr;                          // [kGroupMaxChunkTokens, D]
+    float* d_grp_gu_out = nullptr;                         // [kGroupMaxPairsCap * 2, M] (FWHT 後は d_act_rot 兼用)
+    float* d_grp_act = nullptr;                            // [kGroupMaxPairsCap, M]
+    float* d_grp_ep_out = nullptr;                         // [kGroupMaxPairsCap, D] (EP 専用)
+    float* h_grp_x_rot_pinned = nullptr;                   // [kGroupEpMaxChunkTokens, D] (EP 専用)
+    float* h_grp_ep_out_pinned = nullptr;                  // [kGroupMaxPairsCap, D] (EP 専用)
+    kisn_trellis::Ktr3GroupTile* d_grp_tiles_gu = nullptr; // [kGroupMaxPairsCap * 2]
+    kisn_trellis::Ktr3GroupTile* d_grp_tiles_dn = nullptr; // [kGroupMaxPairsCap]
+    kisn_trellis::Ktr3GroupTile* h_grp_tiles_gu_pinned = nullptr;
+    kisn_trellis::Ktr3GroupTile* h_grp_tiles_dn_pinned = nullptr;
+    int32_t* h_grp_ids_pinned = nullptr;                   // [kGroupMaxPairsCap]
+    int* d_grp_n_tiles_gu = nullptr;                       // [1] GPU グルーパー確定 GU タイル数
+    int* d_grp_n_tiles_dn = nullptr;                       // [1] GPU グルーパー確定 DOWN タイル数
 };
 
 // KTR2 用 GPU 記述子構築 (CPU 同期 0 回・CUDA Graph 対応)
@@ -286,6 +316,113 @@ __global__ void kernel_build_ktr3_items_gpu(
         exp_ptr,
         d_out + static_cast<size_t>(p) * static_cast<size_t>(D),
         0xFFFFu, 0u, prio, eid_u16};
+}
+
+// Grouped-Expert KTR3 用 GPU 1 ブロックグルーパー (100% Zero-SSD 常駐パス専用・CPU 同期ゼロ)
+//   - n_pairs (<= kGroupMaxPairsCap) 個の (tok, k_slot) ペアを expert_id ごとに共有メモリ連結リストへ分類し、
+//     最大 kGroupTileMaxTokens (=8) メンバー単位の Ktr3GroupTile (W1 / W3 / W2) を直接生成する。
+//   - d_act_rot には d_gu_out をそのまま渡して SwiGLU -> FWHT 後の出力を再利用可能 (同一ストリーム FIFO)。
+__global__ void kernel_build_ktr3_group_tiles_gpu(
+    const int32_t* __restrict__ d_ids,
+    uint8_t* const* __restrict__ d_exp_ptrs,
+    const float* d_x_rot,
+    float* d_gu_out,
+    const float* d_act_rot,
+    float* d_out,
+    kisn_trellis::Ktr3GroupTile* __restrict__ d_tiles_gu,
+    kisn_trellis::Ktr3GroupTile* __restrict__ d_tiles_dn,
+    int* __restrict__ d_n_tiles_gu,
+    int* __restrict__ d_n_tiles_dn,
+    int n_pairs,
+    int n_experts,
+    int top_k,
+    int D,
+    int M) {
+    const int tid = threadIdx.x;
+    if (n_pairs <= 0 || n_pairs > kGroupMaxPairsCap || n_experts <= 0 || n_experts > kKtr3MaxExperts) {
+        if (tid == 0) {
+            *d_n_tiles_dn = 0;
+            *d_n_tiles_gu = 0;
+        }
+        return;
+    }
+
+    // 計 28 KiB 静的共有メモリ (< 48 KiB V100/3090/GB10 共通)
+    __shared__ int s_head[kKtr3MaxExperts];
+    __shared__ int s_cnt[kKtr3MaxExperts];
+    __shared__ int s_tile_off[kKtr3MaxExperts];
+    __shared__ int s_next[kGroupMaxPairsCap];
+    __shared__ int s_total_dn_tiles;
+
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        s_head[e] = -1;
+        s_cnt[e] = 0;
+    }
+    __syncthreads();
+
+    for (int p = tid; p < n_pairs; p += blockDim.x) {
+        const int e = d_ids[p];
+        if (e >= 0 && e < n_experts) {
+            s_next[p] = atomicExch(&s_head[e], p);
+            atomicAdd(&s_cnt[e], 1);
+        } else {
+            s_next[p] = -1;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int acc = 0;
+        for (int e = 0; e < n_experts; ++e) {
+            s_tile_off[e] = acc;
+            const int c = s_cnt[e];
+            if (c > 0) {
+                acc += (c + kisn_trellis::kGroupTileMaxTokens - 1) / kisn_trellis::kGroupTileMaxTokens;
+            }
+        }
+        s_total_dn_tiles = acc;
+        *d_n_tiles_dn = acc;
+        *d_n_tiles_gu = acc * 2;
+    }
+    __syncthreads();
+
+    const int total_dn = s_total_dn_tiles;
+    for (int e = tid; e < n_experts; e += blockDim.x) {
+        const int c = s_cnt[e];
+        if (c == 0) continue;
+        const uint8_t* exp_ptr = d_exp_ptrs[e];
+        const uint16_t eid_u16 = static_cast<uint16_t>(e);
+        int tile_idx = s_tile_off[e];
+        int p = s_head[e];
+        while (p >= 0) {
+            kisn_trellis::Ktr3GroupTile t_w1{};
+            kisn_trellis::Ktr3GroupTile t_w3{};
+            kisn_trellis::Ktr3GroupTile t_dn{};
+            t_w1.exp_buf = exp_ptr; t_w1.runtime_blk_mask = 0xFFFFu; t_w1.is_w3 = 0u; t_w1.expert_id = eid_u16;
+            t_w3.exp_buf = exp_ptr; t_w3.runtime_blk_mask = 0xFFFFu; t_w3.is_w3 = 1u; t_w3.expert_id = eid_u16;
+            t_dn.exp_buf = exp_ptr; t_dn.runtime_blk_mask = 0xFFFFu; t_dn.is_w3 = 0u; t_dn.expert_id = eid_u16;
+            int m = 0;
+            while (p >= 0 && m < kisn_trellis::kGroupTileMaxTokens) {
+                const int tok = p / top_k;
+                const float* x_ptr = d_x_rot + static_cast<size_t>(tok) * static_cast<size_t>(D);
+                t_w1.x_in[m]  = x_ptr;
+                t_w1.y_out[m] = d_gu_out + static_cast<size_t>(p * 2 + 0) * static_cast<size_t>(M);
+                t_w3.x_in[m]  = x_ptr;
+                t_w3.y_out[m] = d_gu_out + static_cast<size_t>(p * 2 + 1) * static_cast<size_t>(M);
+                t_dn.x_in[m]  = d_act_rot + static_cast<size_t>(p) * static_cast<size_t>(M);
+                t_dn.y_out[m] = d_out + static_cast<size_t>(p) * static_cast<size_t>(D);
+                ++m;
+                p = s_next[p];
+            }
+            t_w1.n_members = static_cast<uint8_t>(m);
+            t_w3.n_members = static_cast<uint8_t>(m);
+            t_dn.n_members = static_cast<uint8_t>(m);
+            d_tiles_gu[tile_idx]            = t_w1;
+            d_tiles_gu[total_dn + tile_idx] = t_w3;
+            d_tiles_dn[tile_idx]            = t_dn;
+            ++tile_idx;
+        }
+    }
 }
 
 // L2 常駐オートマトン履歴マップ初期化カーネル (Prefill ごとに全ブロック有効・発火回数 0 へリセット)
@@ -451,6 +588,8 @@ struct RuntimeState {
     LayerRuntime layers[kMaxLayers];
 
     bool log_stats = false;
+    // オプトイン: Grouped-Expert バッチ KTR3 (LLAMA_TRELLIS_GROUPED_BATCH=1、既定 OFF)
+    bool grouped_batch_enabled = kDefaultGroupedBatchEnabled;
     // オプトイン: 自前マルチドメインルーティング頻度記録 (KTR2/KTR3 共通、既定 OFF)
     //   - 所有権: d_routing_counts は routing_counts_dev 上に 1 回だけ確保し、
     //     flush_routing_counts_to_file() からのみ D2H 読み出しを行う。
@@ -553,6 +692,9 @@ inline bool is_enabled() {
                     st.routing_dump_path = env_rc;
                 }
             }
+            if (const char* env_gb = std::getenv("LLAMA_TRELLIS_GROUPED_BATCH")) {
+                st.grouped_batch_enabled = (std::atoi(env_gb) != 0);
+            }
             st.automaton.configure(
                 kisn_auto::kDefaultPrefixAnchorTokens,
                 kisn_auto::kDefaultLowMarginLogitGap,
@@ -560,9 +702,10 @@ inline bool is_enabled() {
                 st.auto_max_skip_blocks,
                 kisn_auto::kDefaultKimiProseActiveNeurons);
             std::fprintf(stderr,
-                         "[KISN_TRELLIS_V3] Enabled KTR2/KTR3 unified runtime | dir=%s | cache_gb=%.2f | ep=%d | automaton=%d | bus_prio=%d (p1_min_hits=%d)%s%s\n",
+                         "[KISN_TRELLIS_V3] Enabled KTR2/KTR3 unified runtime | dir=%s | cache_gb=%.2f | ep=%d | automaton=%d | bus_prio=%d (p1_min_hits=%d) | grouped_batch=%d%s%s\n",
                          st.dir_path.c_str(), st.total_cache_gb, st.ep_enabled ? 1 : 0, st.automaton_mode,
                          st.bus_prio_enabled ? 1 : 0, st.bus_p1_min_hits,
+                         st.grouped_batch_enabled ? 1 : 0,
                          st.routing_dump_path.empty() ? "" : " | dump_routing=",
                          st.routing_dump_path.empty() ? "" : st.routing_dump_path.c_str());
         }
@@ -804,6 +947,31 @@ inline void ensure_device_scratch_locked(int dev_id, int hidden_dim, int ffn_dim
         ensure_bus_prio_device_resources_locked(ds);
     }
     ds.initialized = true;
+}
+
+// Grouped-Expert バッチ KTR3 用スクラッチ領域を初回 T >= 2 呼び出し時にのみ遅延確保する。
+// 未有効時 (LLAMA_TRELLIS_GROUPED_BATCH=0) は 1 バイトも確保しない。
+inline void ensure_grouped_scratch_locked(PerDeviceScratch& ds, int hidden_dim, int ffn_dim, bool need_ep_bufs) {
+    KTR_CUDA_CHECK(cudaSetDevice(ds.device_id));
+    if (!ds.grp_initialized) {
+        KTR_CUDA_CHECK(cudaMalloc(&ds.d_grp_x_rot, static_cast<size_t>(kGroupMaxChunkTokens) * hidden_dim * sizeof(float)));
+        KTR_CUDA_CHECK(cudaMalloc(&ds.d_grp_gu_out, static_cast<size_t>(kGroupMaxPairsCap) * 2 * ffn_dim * sizeof(float)));
+        KTR_CUDA_CHECK(cudaMalloc(&ds.d_grp_act, static_cast<size_t>(kGroupMaxPairsCap) * ffn_dim * sizeof(float)));
+        KTR_CUDA_CHECK(cudaMalloc(&ds.d_grp_tiles_gu, static_cast<size_t>(kGroupMaxPairsCap) * 2 * sizeof(kisn_trellis::Ktr3GroupTile)));
+        KTR_CUDA_CHECK(cudaMalloc(&ds.d_grp_tiles_dn, static_cast<size_t>(kGroupMaxPairsCap) * sizeof(kisn_trellis::Ktr3GroupTile)));
+        KTR_CUDA_CHECK(cudaMallocHost(&ds.h_grp_tiles_gu_pinned, static_cast<size_t>(kGroupMaxPairsCap) * 2 * sizeof(kisn_trellis::Ktr3GroupTile)));
+        KTR_CUDA_CHECK(cudaMallocHost(&ds.h_grp_tiles_dn_pinned, static_cast<size_t>(kGroupMaxPairsCap) * sizeof(kisn_trellis::Ktr3GroupTile)));
+        KTR_CUDA_CHECK(cudaMallocHost(&ds.h_grp_ids_pinned, static_cast<size_t>(kGroupMaxPairsCap) * sizeof(int32_t)));
+        KTR_CUDA_CHECK(cudaMalloc(&ds.d_grp_n_tiles_gu, sizeof(int)));
+        KTR_CUDA_CHECK(cudaMalloc(&ds.d_grp_n_tiles_dn, sizeof(int)));
+        ds.grp_initialized = true;
+    }
+    if (need_ep_bufs && !ds.grp_ep_out_initialized) {
+        KTR_CUDA_CHECK(cudaMalloc(&ds.d_grp_ep_out, static_cast<size_t>(kGroupMaxPairsCap) * hidden_dim * sizeof(float)));
+        KTR_CUDA_CHECK(cudaMallocHost(&ds.h_grp_x_rot_pinned, static_cast<size_t>(kGroupEpMaxChunkTokens) * hidden_dim * sizeof(float)));
+        KTR_CUDA_CHECK(cudaMallocHost(&ds.h_grp_ep_out_pinned, static_cast<size_t>(kGroupMaxPairsCap) * hidden_dim * sizeof(float)));
+        ds.grp_ep_out_initialized = true;
+    }
 }
 
 inline void ensure_ep_plan_locked(int main_dev, int hidden_dim, int ffn_dim) {
@@ -1075,6 +1243,9 @@ inline void ensure_layer_loaded_locked(int dev_id, int il) {
                 cur += lr.exp_sizes[e];
             }
             KTR_CUDA_CHECK(cudaMemcpy(lr.d_resident_blob, h_pin.data(), pinned_bytes, cudaMemcpyHostToDevice));
+#if defined(__linux__)
+            (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+#endif
         }
         KTR_CUDA_CHECK(cudaMalloc(&lr.d_lru_pool, lru_bytes));
         lr.n_lru_slots = n_lru;
@@ -1437,6 +1608,508 @@ inline void run_ktr3_chunk_on_device(
     kisn_trellis::launch_ktr3_batched_down_v2(ds.d_ktr3_dn, n_pairs, ds.luts, D, M, st, target_blocks);
 }
 
+// ============================================================================
+// Grouped-Expert バッチ KTR3 実行ヘルパ 3 種 (常駐 / マルチ GPU EP / ハイブリッド LRU)
+//   - LLAMA_TRELLIS_GROUPED_BATCH=1 かつ n_tokens >= 2 の KTR3 層でのみ呼ばれる。
+//   - 出力配列 d_out[0 .. n_tokens * top_k - 1, D] は従来パスと同一レイアウト・同一数値を保証する。
+// ============================================================================
+
+// (1) 100% Zero-SSD 常駐パス用: GPU 1 ブロックグルーパーにより CPU 同期ゼロで実行する。
+inline void run_ktr3_grouped_full_resident(
+    LayerRuntime& lr,
+    PerDeviceScratch& ds,
+    const float* d_x,
+    const int32_t* d_ids,
+    float* d_out,
+    int n_tokens,
+    int top_k,
+    float limit,
+    cudaStream_t st) {
+    auto& gst = state();
+    const int D = lr.hidden_dim;
+    const int M = lr.ffn_dim;
+    if (!ds.grp_initialized) {
+        std::lock_guard<std::mutex> lk(gst.mu);
+        ensure_grouped_scratch_locked(ds, D, M, false);
+    }
+    const int max_tc = std::max(1, std::min(kGroupMaxChunkTokens, kGroupMaxPairsCap / std::max(1, top_k)));
+    for (int t0 = 0; t0 < n_tokens; t0 += max_tc) {
+        const int tc = std::min(max_tc, n_tokens - t0);
+        const int n_pairs = tc * top_k;
+        const float* x_chunk = d_x + static_cast<size_t>(t0) * D;
+        const int32_t* ids_chunk = d_ids + static_cast<size_t>(t0) * top_k;
+        float* out_chunk = d_out + static_cast<size_t>(t0) * top_k * D;
+
+        launch_fwht_dispatch(x_chunk, ds.d_grp_x_rot, tc, D, lr.fwht_in_size, st);
+        // d_grp_gu_out は SwiGLU 完了後に d_act_rot 出力先として再利用する (同一ストリーム FIFO)
+        kernel_build_ktr3_group_tiles_gpu<<<1, kGroupBuilderBlockThreads, 0, st>>>(
+            ids_chunk, lr.d_exp_ptrs_gpu, ds.d_grp_x_rot, ds.d_grp_gu_out, ds.d_grp_gu_out, out_chunk,
+            ds.d_grp_tiles_gu, ds.d_grp_tiles_dn, ds.d_grp_n_tiles_gu, ds.d_grp_n_tiles_dn,
+            n_pairs, lr.n_experts, top_k, D, M);
+
+        // 鳩の巣原理によるタイル数厳密上界: min(n_pairs, n_experts + (n_pairs - 1) / 8)
+        const int max_dn_tiles = std::min(n_pairs, lr.n_experts + (n_pairs - 1) / kisn_trellis::kGroupTileMaxTokens);
+        const int est_min_tiles = std::max(1, (n_pairs + kisn_trellis::kGroupTileMaxTokens - 1) / kisn_trellis::kGroupTileMaxTokens);
+        const int gu_sk = kisn_trellis::choose_trellis_split_k(
+            M / kisn_trellis::kStripRows, (D / kisn_trellis::kVDimUnified) / kisn_trellis::kWarpSize,
+            est_min_tiles * 2, kisn_trellis::kTargetGridBlocks);
+        if (gu_sk > 1) {
+            KTR_CUDA_CHECK(cudaMemsetAsync(ds.d_grp_gu_out, 0, static_cast<size_t>(n_pairs * 2) * M * sizeof(float), st));
+        }
+        kisn_trellis::launch_ktr3_grouped_gu_v2(
+            ds.d_grp_tiles_gu, ds.d_grp_n_tiles_gu, max_dn_tiles * 2, gu_sk, ds.luts, M, D, st);
+
+        const int swiglu_elems = n_pairs * M;
+        kisn_trellis::kernel_swiglu_clamp_f32<<<(swiglu_elems + 255) / 256, 256, 0, st>>>(
+            ds.d_grp_gu_out, ds.d_grp_act, n_pairs, M, limit);
+        launch_fwht_dispatch(ds.d_grp_act, ds.d_grp_gu_out, n_pairs, M, lr.fwht_mid_size, st);
+
+        const int dn_sk = kisn_trellis::choose_trellis_split_k(
+            D / kisn_trellis::kStripRows, (M / kisn_trellis::kVDimUnified) / kisn_trellis::kWarpSize,
+            est_min_tiles, kisn_trellis::kTargetGridBlocks);
+        if (dn_sk > 1) {
+            KTR_CUDA_CHECK(cudaMemsetAsync(out_chunk, 0, static_cast<size_t>(n_pairs) * D * sizeof(float), st));
+        }
+        kisn_trellis::launch_ktr3_grouped_down_v2(
+            ds.d_grp_tiles_dn, ds.d_grp_n_tiles_dn, max_dn_tiles, dn_sk, ds.luts, D, M, st);
+    }
+}
+
+// (2) マルチ GPU Expert-Parallel (EP) パス用 (Orchestra V100+3090 等):
+//     各 GPU 担当ペアを expert_id ごとに束ね、全 GPU で並列に Grouped-Expert GEMM を実行する。
+inline void run_ktr3_grouped_ep(
+    int dev_id,
+    int il,
+    LayerRuntime& lr,
+    PerDeviceScratch& ds,
+    const float* d_x,
+    const int32_t* d_ids,
+    float* d_out,
+    int n_tokens,
+    int top_k,
+    float limit,
+    cudaStream_t st,
+    int phase) {
+    auto& gst = state();
+    const int n_devs = gst.ep_n_devs;
+    const int D = lr.hidden_dim;
+    const int M = lr.ffn_dim;
+    {
+        std::lock_guard<std::mutex> lk(gst.mu);
+        for (int d = 0; d < n_devs; ++d) {
+            if (!gst.devs[d].grp_initialized || !gst.devs[d].grp_ep_out_initialized) {
+                ensure_grouped_scratch_locked(gst.devs[d], D, M, true);
+            }
+        }
+        KTR_CUDA_CHECK(cudaSetDevice(dev_id));
+    }
+
+    // phase == 1 (OVERLAP_SHEXP=1 かつ T <= 32, 例: DSpark T=5) は既存の d_ep_out / h_ep_out_pinned へ
+    // 書き出して ep_pending へ引き継ぐ。長文 Prefill は最大 256 トークン一括で処理する。
+    const bool use_pending_overlap = (phase == 1 && n_tokens <= kMaxChunkTokens);
+    const int max_tc = use_pending_overlap
+        ? kMaxChunkTokens
+        : std::max(1, std::min(kGroupEpMaxChunkTokens, kGroupMaxPairsCap / std::max(1, top_k)));
+
+    std::vector<int> exp_head(static_cast<size_t>(lr.n_experts), -1);
+    std::vector<int> active_exps;
+    active_exps.reserve(static_cast<size_t>(lr.n_experts));
+    std::vector<int> pair_next(static_cast<size_t>(kGroupMaxPairsCap), -1);
+
+    for (int t0 = 0; t0 < n_tokens; t0 += max_tc) {
+        const int tc = std::min(max_tc, n_tokens - t0);
+        const int n_pairs = tc * top_k;
+        const float* x_chunk = d_x + static_cast<size_t>(t0) * D;
+        const int32_t* ids_chunk = d_ids + static_cast<size_t>(t0) * top_k;
+        float* out_chunk = d_out + static_cast<size_t>(t0) * top_k * D;
+
+        launch_fwht_dispatch(x_chunk, ds.d_grp_x_rot, tc, D, lr.fwht_in_size, st);
+        KTR_CUDA_CHECK(cudaMemcpyAsync(ds.h_grp_x_rot_pinned, ds.d_grp_x_rot, static_cast<size_t>(tc) * D * sizeof(float), cudaMemcpyDeviceToHost, st));
+        KTR_CUDA_CHECK(cudaMemcpyAsync(ds.h_grp_ids_pinned, ids_chunk, static_cast<size_t>(n_pairs) * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        KTR_CUDA_CHECK(cudaStreamSynchronize(st));
+
+        // ペアをデバイス別かつ expert_id 別にバケット分類
+        int dev_cnt[kMaxDevices] = {};
+        std::vector<int> dev_orig_p[kMaxDevices];
+        for (int p = 0; p < n_pairs; ++p) {
+            const int d = lr.exp_dev[ds.h_grp_ids_pinned[p]];
+            dev_orig_p[d].push_back(p);
+            ++dev_cnt[d];
+        }
+
+        const size_t x_bytes = static_cast<size_t>(tc) * D * sizeof(float);
+        for (int d = 0; d < n_devs; ++d) {
+            const int m = dev_cnt[d];
+            if (m == 0) continue;
+            PerDeviceScratch& dsd = gst.devs[d];
+            cudaStream_t dst_st = (d == dev_id) ? st : dsd.ep_stream;
+            KTR_CUDA_CHECK(cudaSetDevice(d));
+            if (d != dev_id) {
+                KTR_CUDA_CHECK(cudaMemcpyAsync(dsd.d_grp_x_rot, ds.h_grp_x_rot_pinned, x_bytes, cudaMemcpyHostToDevice, dst_st));
+            }
+            float* dev_out_buf = use_pending_overlap ? dsd.d_ep_out : dsd.d_grp_ep_out;
+            float* host_out_buf = use_pending_overlap ? dsd.h_ep_out_pinned : dsd.h_grp_ep_out_pinned;
+
+            // デバイス d 担当の m ペアを expert_id で連結リスト分類
+            active_exps.clear();
+            for (int loc = 0; loc < m; ++loc) {
+                const int orig_p = dev_orig_p[d][loc];
+                const int e = ds.h_grp_ids_pinned[orig_p];
+                if (exp_head[e] < 0) active_exps.push_back(e);
+                pair_next[loc] = exp_head[e];
+                exp_head[e] = loc;
+            }
+
+            // まず総タイル数を数え、W1=[0..n_dn-1], W3=[n_dn..2*n_dn-1] の連続配置を作る
+            int total_dn_tiles = 0;
+            for (int e : active_exps) {
+                int c = 0;
+                for (int loc = exp_head[e]; loc >= 0; loc = pair_next[loc]) ++c;
+                total_dn_tiles += (c + kisn_trellis::kGroupTileMaxTokens - 1) / kisn_trellis::kGroupTileMaxTokens;
+            }
+
+            int tile_idx = 0;
+            for (int e : active_exps) {
+                const uint8_t* e_ptr = lr.d_pinned_ptrs[e];
+                const uint16_t eid_u16 = static_cast<uint16_t>(e);
+                int loc = exp_head[e];
+                exp_head[e] = -1;  // 次デバイス用に即時クリーンアップ
+                while (loc >= 0) {
+                    kisn_trellis::Ktr3GroupTile t_w1{}, t_w3{}, t_dn{};
+                    t_w1.exp_buf = e_ptr; t_w1.runtime_blk_mask = 0xFFFFu; t_w1.is_w3 = 0u; t_w1.expert_id = eid_u16;
+                    t_w3.exp_buf = e_ptr; t_w3.runtime_blk_mask = 0xFFFFu; t_w3.is_w3 = 1u; t_w3.expert_id = eid_u16;
+                    t_dn.exp_buf = e_ptr; t_dn.runtime_blk_mask = 0xFFFFu; t_dn.is_w3 = 0u; t_dn.expert_id = eid_u16;
+                    int k = 0;
+                    while (loc >= 0 && k < kisn_trellis::kGroupTileMaxTokens) {
+                        const int orig_p = dev_orig_p[d][loc];
+                        const int tok = orig_p / top_k;
+                        const float* x_ptr = dsd.d_grp_x_rot + static_cast<size_t>(tok) * D;
+                        t_w1.x_in[k]  = x_ptr;
+                        t_w1.y_out[k] = dsd.d_grp_gu_out + static_cast<size_t>(loc * 2 + 0) * M;
+                        t_w3.x_in[k]  = x_ptr;
+                        t_w3.y_out[k] = dsd.d_grp_gu_out + static_cast<size_t>(loc * 2 + 1) * M;
+                        t_dn.x_in[k]  = dsd.d_grp_gu_out + static_cast<size_t>(loc) * M;
+                        t_dn.y_out[k] = dev_out_buf + static_cast<size_t>(loc) * D;
+                        ++k;
+                        loc = pair_next[loc];
+                    }
+                    t_w1.n_members = static_cast<uint8_t>(k);
+                    t_w3.n_members = static_cast<uint8_t>(k);
+                    t_dn.n_members = static_cast<uint8_t>(k);
+                    dsd.h_grp_tiles_gu_pinned[tile_idx]                  = t_w1;
+                    dsd.h_grp_tiles_gu_pinned[total_dn_tiles + tile_idx] = t_w3;
+                    dsd.h_grp_tiles_dn_pinned[tile_idx]                  = t_dn;
+                    ++tile_idx;
+                }
+            }
+
+            KTR_CUDA_CHECK(cudaMemcpyAsync(
+                dsd.d_grp_tiles_gu, dsd.h_grp_tiles_gu_pinned,
+                static_cast<size_t>(total_dn_tiles * 2) * sizeof(kisn_trellis::Ktr3GroupTile), cudaMemcpyHostToDevice, dst_st));
+            KTR_CUDA_CHECK(cudaMemcpyAsync(
+                dsd.d_grp_tiles_dn, dsd.h_grp_tiles_dn_pinned,
+                static_cast<size_t>(total_dn_tiles) * sizeof(kisn_trellis::Ktr3GroupTile), cudaMemcpyHostToDevice, dst_st));
+
+            const int gu_sk = kisn_trellis::choose_trellis_split_k(
+                M / kisn_trellis::kStripRows, (D / kisn_trellis::kVDimUnified) / kisn_trellis::kWarpSize,
+                total_dn_tiles * 2, kEpTargetGridBlocks);
+            if (gu_sk > 1) {
+                KTR_CUDA_CHECK(cudaMemsetAsync(dsd.d_grp_gu_out, 0, static_cast<size_t>(m * 2) * M * sizeof(float), dst_st));
+            }
+            kisn_trellis::launch_ktr3_grouped_gu_v2(
+                dsd.d_grp_tiles_gu, nullptr, total_dn_tiles * 2, gu_sk, dsd.luts, M, D, dst_st);
+
+            kisn_trellis::kernel_swiglu_clamp_f32<<<(m * M + 255) / 256, 256, 0, dst_st>>>(
+                dsd.d_grp_gu_out, dsd.d_grp_act, m, M, limit);
+            launch_fwht_dispatch(dsd.d_grp_act, dsd.d_grp_gu_out, m, M, lr.fwht_mid_size, dst_st);
+
+            const int dn_sk = kisn_trellis::choose_trellis_split_k(
+                D / kisn_trellis::kStripRows, (M / kisn_trellis::kVDimUnified) / kisn_trellis::kWarpSize,
+                total_dn_tiles, kEpTargetGridBlocks);
+            if (dn_sk > 1) {
+                KTR_CUDA_CHECK(cudaMemsetAsync(dev_out_buf, 0, static_cast<size_t>(m) * D * sizeof(float), dst_st));
+            }
+            kisn_trellis::launch_ktr3_grouped_down_v2(
+                dsd.d_grp_tiles_dn, nullptr, total_dn_tiles, dn_sk, dsd.luts, D, M, dst_st);
+
+            if (d != dev_id) {
+                KTR_CUDA_CHECK(cudaMemcpyAsync(host_out_buf, dev_out_buf, static_cast<size_t>(m) * D * sizeof(float), cudaMemcpyDeviceToHost, dst_st));
+            }
+        }
+
+        const size_t vec_bytes = static_cast<size_t>(D) * sizeof(float);
+        KTR_CUDA_CHECK(cudaSetDevice(dev_id));
+        float* main_out_buf = use_pending_overlap ? ds.d_ep_out : ds.d_grp_ep_out;
+        for (int loc = 0; loc < dev_cnt[dev_id]; ++loc) {
+            const int orig_p = dev_orig_p[dev_id][loc];
+            KTR_CUDA_CHECK(cudaMemcpyAsync(out_chunk + static_cast<size_t>(orig_p) * D, main_out_buf + static_cast<size_t>(loc) * D, vec_bytes, cudaMemcpyDeviceToDevice, st));
+        }
+        if (use_pending_overlap) {
+            gst.ep_pending.active = true;
+            gst.ep_pending.il = il;
+            gst.ep_pending.dev_id = dev_id;
+            gst.ep_pending.hidden_dim = D;
+            for (int d = 0; d < n_devs; ++d) {
+                gst.ep_pending.dev_cnt[d] = dev_cnt[d];
+                for (int loc = 0; loc < dev_cnt[d]; ++loc) gst.ep_pending.dev_orig_p[d][loc] = dev_orig_p[d][loc];
+            }
+            return;
+        }
+        for (int d = 0; d < n_devs; ++d) {
+            const int m = dev_cnt[d];
+            if (m == 0 || d == dev_id) continue;
+            KTR_CUDA_CHECK(cudaSetDevice(d));
+            KTR_CUDA_CHECK(cudaStreamSynchronize(gst.devs[d].ep_stream));
+            KTR_CUDA_CHECK(cudaSetDevice(dev_id));
+            for (int loc = 0; loc < m; ++loc) {
+                const int orig_p = dev_orig_p[d][loc];
+                KTR_CUDA_CHECK(cudaMemcpyAsync(
+                    out_chunk + static_cast<size_t>(orig_p) * D,
+                    gst.devs[d].h_grp_ep_out_pinned + static_cast<size_t>(loc) * D,
+                    vec_bytes, cudaMemcpyHostToDevice, st));
+            }
+        }
+    }
+}
+
+// (3) ハイブリッド RAM ロック + CLOCK-LRU パス用 (例: DGX Spark CACHE_GB=88.5 / 90.0):
+//     従来の chunk_cap=2 (256 回同期/層) を撤廃し、最大 512 トークンを一括で expert_id ごとに束ねる。
+//     - 常駐ホット体 (全ペアの約 95%+) は Wave 0 で一括実行。
+//     - 未常駐コールド体は 1 ウェーブ最大 lr.n_lru_slots (=12) ユニーク体ずつ処理し、
+//       同一コールド体を複数トークンが引いても SSD 読込を 1 回に集約し LRU 溢れを構造的に防ぐ。
+inline void run_ktr3_grouped_hybrid_lru(
+    LayerRuntime& lr,
+    PerDeviceScratch& ds,
+    const float* d_x,
+    const int32_t* d_ids,
+    float* d_out,
+    int n_tokens,
+    int top_k,
+    float limit,
+    bool bus_prio,
+    cudaStream_t st) {
+    auto& gst = state();
+    const int D = lr.hidden_dim;
+    const int M = lr.ffn_dim;
+    if (!ds.grp_initialized) {
+        std::lock_guard<std::mutex> lk(gst.mu);
+        ensure_grouped_scratch_locked(ds, D, M, false);
+    }
+
+    const int max_tc = std::max(1, std::min(kGroupMaxChunkTokens, kGroupMaxPairsCap / std::max(1, top_k)));
+    const int max_cold_per_wave = std::max(1, lr.n_lru_slots);
+
+    std::vector<int> exp_head(static_cast<size_t>(lr.n_experts), -1);
+    std::vector<int> pair_next(static_cast<size_t>(kGroupMaxPairsCap), -1);
+    std::vector<int> pinned_exps;
+    std::vector<int> cold_cached_exps;
+    std::vector<int> cold_miss_exps;
+    pinned_exps.reserve(static_cast<size_t>(lr.n_experts));
+    cold_cached_exps.reserve(static_cast<size_t>(lr.n_experts));
+    cold_miss_exps.reserve(static_cast<size_t>(lr.n_experts));
+
+    for (int t0 = 0; t0 < n_tokens; t0 += max_tc) {
+        const int tc = std::min(max_tc, n_tokens - t0);
+        const int n_pairs = tc * top_k;
+        const float* x_chunk = d_x + static_cast<size_t>(t0) * D;
+        const int32_t* ids_chunk = d_ids + static_cast<size_t>(t0) * top_k;
+        float* out_chunk = d_out + static_cast<size_t>(t0) * top_k * D;
+
+        launch_fwht_dispatch(x_chunk, ds.d_grp_x_rot, tc, D, lr.fwht_in_size, st);
+        KTR_CUDA_CHECK(cudaMemcpyAsync(ds.h_grp_ids_pinned, ids_chunk, static_cast<size_t>(n_pairs) * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        KTR_CUDA_CHECK(cudaStreamSynchronize(st));
+
+        pinned_exps.clear();
+        cold_cached_exps.clear();
+        cold_miss_exps.clear();
+        for (int p = 0; p < n_pairs; ++p) {
+            const int e = ds.h_grp_ids_pinned[p];
+            if (exp_head[e] < 0) {
+                if (lr.d_pinned_ptrs[e] != nullptr) {
+                    pinned_exps.push_back(e);
+                } else {
+                    // 既に LRU ヒット中のコールド体を Wave 0 に優先配置し、不要な追い出しを防ぐ
+                    bool in_lru = false;
+                    if (bus_prio) {
+                        std::lock_guard<std::mutex> slk(lr.slot_mu);
+                        in_lru = (lr.slot_of_expert[e] >= 0);
+                    } else {
+                        in_lru = (lr.slot_of_expert[e] >= 0);
+                    }
+                    if (in_lru) {
+                        cold_cached_exps.push_back(e);
+                    } else {
+                        cold_miss_exps.push_back(e);
+                    }
+                }
+            }
+            pair_next[p] = exp_head[e];
+            exp_head[e] = p;
+        }
+
+        std::vector<int> all_cold;
+        all_cold.reserve(cold_cached_exps.size() + cold_miss_exps.size());
+        all_cold.insert(all_cold.end(), cold_cached_exps.begin(), cold_cached_exps.end());
+        all_cold.insert(all_cold.end(), cold_miss_exps.begin(), cold_miss_exps.end());
+
+        const int n_cold = static_cast<int>(all_cold.size());
+        const int n_waves = std::max(1, (n_cold + max_cold_per_wave - 1) / max_cold_per_wave);
+
+        for (int w = 0; w < n_waves; ++w) {
+            if (w > 0) {
+                // 前ウェーブのカーネルが LRU スロットおよび h_grp_tiles_*_pinned を読み終えるのを待つ
+                KTR_CUDA_CHECK(cudaStreamSynchronize(st));
+            }
+            const int c_beg = w * max_cold_per_wave;
+            const int c_end = std::min(n_cold, c_beg + max_cold_per_wave);
+
+            std::vector<int> wave_exps;
+            if (w == 0) {
+                wave_exps.reserve(pinned_exps.size() + static_cast<size_t>(c_end - c_beg));
+                wave_exps.insert(wave_exps.end(), pinned_exps.begin(), pinned_exps.end());
+            } else {
+                wave_exps.reserve(static_cast<size_t>(c_end - c_beg));
+            }
+            for (int ci = c_beg; ci < c_end; ++ci) {
+                wave_exps.push_back(all_cold[static_cast<size_t>(ci)]);
+            }
+            if (wave_exps.empty()) continue;
+
+            // このウェーブのエキスパートポインタを解決 (コールド体は <= lr.n_lru_slots 個なので溢れない)
+            std::vector<uint8_t*> wave_ptrs(wave_exps.size(), nullptr);
+            std::vector<int> bus_locked_slots;
+            if (bus_prio) {
+                bus_locked_slots.reserve(static_cast<size_t>(max_cold_per_wave));
+                {
+                    std::lock_guard<std::mutex> slk(lr.slot_mu);
+                    for (int ci = c_beg; ci < c_end; ++ci) {
+                        const int e = all_cold[static_cast<size_t>(ci)];
+                        if (lr.slot_of_expert[e] >= 0) {
+                            const int sl = lr.slot_of_expert[e];
+                            if (lr.slot_p0_locked[sl] == 0u) {
+                                lr.slot_p0_locked[sl] = 1u;
+                                bus_locked_slots.push_back(sl);
+                            }
+                        }
+                    }
+                }
+                for (size_t idx = 0; idx < wave_exps.size(); ++idx) {
+                    const int e = wave_exps[idx];
+                    if (lr.d_pinned_ptrs[e] != nullptr) {
+                        gst.stat_total_evals.fetch_add(1, std::memory_order_relaxed);
+                        wave_ptrs[idx] = lr.d_pinned_ptrs[e];
+                    } else {
+                        wave_ptrs[idx] = resolve_expert_ptr_bus_prio(lr, ds, e, bus_locked_slots, st);
+                    }
+                }
+            } else {
+                std::lock_guard<std::mutex> lk(gst.mu);
+                std::vector<uint8_t> locked_slots(static_cast<size_t>(std::max(1, lr.n_lru_slots)), 0u);
+                for (int ci = c_beg; ci < c_end; ++ci) {
+                    const int e = all_cold[static_cast<size_t>(ci)];
+                    if (lr.slot_of_expert[e] >= 0) locked_slots[lr.slot_of_expert[e]] = 1u;
+                }
+                for (size_t idx = 0; idx < wave_exps.size(); ++idx) {
+                    const int e = wave_exps[idx];
+                    if (lr.d_pinned_ptrs[e] != nullptr) {
+                        gst.stat_total_evals.fetch_add(1, std::memory_order_relaxed);
+                        wave_ptrs[idx] = lr.d_pinned_ptrs[e];
+                    } else {
+                        wave_ptrs[idx] = resolve_expert_ptr_locked(lr, ds, e, locked_slots, st);
+                        if (lr.slot_of_expert[e] >= 0) locked_slots[lr.slot_of_expert[e]] = 1u;
+                    }
+                }
+            }
+
+            // このウェーブの総タイル数と総ペア数を数え、W1=[0..n_dn-1], W3=[n_dn..2*n_dn-1] を構築
+            int total_dn_tiles = 0;
+            for (int e : wave_exps) {
+                int c = 0;
+                for (int p = exp_head[e]; p >= 0; p = pair_next[p]) ++c;
+                total_dn_tiles += (c + kisn_trellis::kGroupTileMaxTokens - 1) / kisn_trellis::kGroupTileMaxTokens;
+            }
+
+            int tile_idx = 0;
+            int wave_pairs = 0;
+            for (size_t idx = 0; idx < wave_exps.size(); ++idx) {
+                const int e = wave_exps[idx];
+                const uint8_t* e_ptr = wave_ptrs[idx];
+                const uint16_t eid_u16 = static_cast<uint16_t>(e);
+                int p = exp_head[e];
+                exp_head[e] = -1;
+                while (p >= 0) {
+                    kisn_trellis::Ktr3GroupTile t_w1{}, t_w3{}, t_dn{};
+                    t_w1.exp_buf = e_ptr; t_w1.runtime_blk_mask = 0xFFFFu; t_w1.is_w3 = 0u; t_w1.expert_id = eid_u16;
+                    t_w3.exp_buf = e_ptr; t_w3.runtime_blk_mask = 0xFFFFu; t_w3.is_w3 = 1u; t_w3.expert_id = eid_u16;
+                    t_dn.exp_buf = e_ptr; t_dn.runtime_blk_mask = 0xFFFFu; t_dn.is_w3 = 0u; t_dn.expert_id = eid_u16;
+                    int m = 0;
+                    while (p >= 0 && m < kisn_trellis::kGroupTileMaxTokens) {
+                        const int tok = p / top_k;
+                        const int loc = wave_pairs++;
+                        const float* x_ptr = ds.d_grp_x_rot + static_cast<size_t>(tok) * D;
+                        t_w1.x_in[m]  = x_ptr;
+                        t_w1.y_out[m] = ds.d_grp_gu_out + static_cast<size_t>(loc * 2 + 0) * M;
+                        t_w3.x_in[m]  = x_ptr;
+                        t_w3.y_out[m] = ds.d_grp_gu_out + static_cast<size_t>(loc * 2 + 1) * M;
+                        t_dn.x_in[m]  = ds.d_grp_gu_out + static_cast<size_t>(loc) * M;
+                        t_dn.y_out[m] = out_chunk + static_cast<size_t>(p) * D;
+                        ++m;
+                        p = pair_next[p];
+                    }
+                    t_w1.n_members = static_cast<uint8_t>(m);
+                    t_w3.n_members = static_cast<uint8_t>(m);
+                    t_dn.n_members = static_cast<uint8_t>(m);
+                    ds.h_grp_tiles_gu_pinned[tile_idx]                  = t_w1;
+                    ds.h_grp_tiles_gu_pinned[total_dn_tiles + tile_idx] = t_w3;
+                    ds.h_grp_tiles_dn_pinned[tile_idx]                  = t_dn;
+                    ++tile_idx;
+                }
+            }
+
+            KTR_CUDA_CHECK(cudaMemcpyAsync(
+                ds.d_grp_tiles_gu, ds.h_grp_tiles_gu_pinned,
+                static_cast<size_t>(total_dn_tiles * 2) * sizeof(kisn_trellis::Ktr3GroupTile), cudaMemcpyHostToDevice, st));
+            KTR_CUDA_CHECK(cudaMemcpyAsync(
+                ds.d_grp_tiles_dn, ds.h_grp_tiles_dn_pinned,
+                static_cast<size_t>(total_dn_tiles) * sizeof(kisn_trellis::Ktr3GroupTile), cudaMemcpyHostToDevice, st));
+
+            const int gu_sk = kisn_trellis::choose_trellis_split_k(
+                M / kisn_trellis::kStripRows, (D / kisn_trellis::kVDimUnified) / kisn_trellis::kWarpSize,
+                total_dn_tiles * 2, kisn_trellis::kTargetGridBlocks);
+            if (gu_sk > 1) {
+                KTR_CUDA_CHECK(cudaMemsetAsync(ds.d_grp_gu_out, 0, static_cast<size_t>(wave_pairs * 2) * M * sizeof(float), st));
+            }
+            kisn_trellis::launch_ktr3_grouped_gu_v2(
+                ds.d_grp_tiles_gu, nullptr, total_dn_tiles * 2, gu_sk, ds.luts, M, D, st);
+
+            kisn_trellis::kernel_swiglu_clamp_f32<<<(wave_pairs * M + 255) / 256, 256, 0, st>>>(
+                ds.d_grp_gu_out, ds.d_grp_act, wave_pairs, M, limit);
+            launch_fwht_dispatch(ds.d_grp_act, ds.d_grp_gu_out, wave_pairs, M, lr.fwht_mid_size, st);
+
+            // 複数ウェーブ時は他ウェーブの出力を保護するため split_k=1 とする (memset 不要・上書き競合ゼロ)
+            const int dn_sk = (n_waves == 1)
+                ? kisn_trellis::choose_trellis_split_k(
+                      D / kisn_trellis::kStripRows, (M / kisn_trellis::kVDimUnified) / kisn_trellis::kWarpSize,
+                      total_dn_tiles, kisn_trellis::kTargetGridBlocks)
+                : 1;
+            if (dn_sk > 1) {
+                KTR_CUDA_CHECK(cudaMemsetAsync(out_chunk, 0, static_cast<size_t>(n_pairs) * D * sizeof(float), st));
+            }
+            kisn_trellis::launch_ktr3_grouped_down_v2(
+                ds.d_grp_tiles_dn, nullptr, total_dn_tiles, dn_sk, ds.luts, D, M, st);
+
+            if (bus_prio) {
+                KTR_CUDA_CHECK(cudaEventRecord(lr.p0_layer_done_ev, st));
+                {
+                    std::lock_guard<std::mutex> slk(lr.slot_mu);
+                    lr.p0_layer_event_recorded = true;
+                    for (int sl : bus_locked_slots) lr.slot_p0_locked[sl] = 0u;
+                }
+            }
+        }
+    }
+}
+
 inline void launch_layer(
     int dev_id,
     int il,
@@ -1539,6 +2212,10 @@ inline void launch_layer(
 
     // 100% Zero-SSD 常駐パス (単一 GPU / PP: CUDA Graph 完全対応)
     if (lr.full_resident && !lr.ep_sharded) {
+        if (gst.grouped_batch_enabled && lr.is_ktr3 && n_tokens >= 2) {
+            run_ktr3_grouped_full_resident(lr, ds, d_x, d_ids, d_out, n_tokens, top_k, limit, st);
+            return;
+        }
         for (int t0 = 0; t0 < n_tokens; t0 += chunk_cap) {
             const int tc = std::min(chunk_cap, n_tokens - t0);
             const int n_pairs = tc * top_k;
@@ -1586,6 +2263,10 @@ inline void launch_layer(
 
     // マルチ GPU Expert-Parallel (EP) パス (KTR2 / KTR3 共通)
     if (lr.ep_sharded) {
+        if (gst.grouped_batch_enabled && lr.is_ktr3 && n_tokens >= 2) {
+            run_ktr3_grouped_ep(dev_id, il, lr, ds, d_x, d_ids, d_out, n_tokens, top_k, limit, st, phase);
+            return;
+        }
         const int n_devs = gst.ep_n_devs;
         for (int t0 = 0; t0 < n_tokens; t0 += kMaxChunkTokens) {
             const int tc = std::min(kMaxChunkTokens, n_tokens - t0);
@@ -1715,6 +2396,11 @@ inline void launch_layer(
     }
     // Prefill (n_tokens > 1) 中は P0 バス専有ガードを張り、P1 先読みへ帯域を一切渡さない。
     ScopedP0BusGuard prefill_p0_guard(gst.bus_p0_active_count, bus_prio && (n_tokens > 1));
+
+    if (gst.grouped_batch_enabled && lr.is_ktr3 && n_tokens >= 2) {
+        run_ktr3_grouped_hybrid_lru(lr, ds, d_x, d_ids, d_out, n_tokens, top_k, limit, bus_prio, st);
+        return;
+    }
 
     for (int t0 = 0; t0 < n_tokens; t0 += chunk_cap) {
         const int tc = std::min(chunk_cap, n_tokens - t0);

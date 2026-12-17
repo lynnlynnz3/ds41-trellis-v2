@@ -112,6 +112,22 @@ if [[ -f "${PKG_ROOT}/cuda/test_bus_prio_gate1.cu" ]]; then
     -o "${BUILD_DIR}/test_bus_prio_gate1"
 fi
 
+if [[ -f "${PKG_ROOT}/cuda/test_ktr3_grouped_gate1.cu" ]]; then
+  echo "[BUILD] Compiling Grouped-Expert KTR3 Gate-1 test (${GENCODE_FLAGS[*]})..."
+  "${NVCC_BIN}" -O3 -std=c++17 "${GENCODE_FLAGS[@]}" --use_fast_math \
+    -Xcompiler "-Wall -Wextra -Werror -pthread" \
+    -I"${PKG_ROOT}" \
+    "${PKG_ROOT}/cuda/test_ktr3_grouped_gate1.cu" \
+    -o "${BUILD_DIR}/test_ktr3_grouped_gate1"
+fi
+
+if [[ -f "${PKG_ROOT}/runtime/test_kisn_dspark_autobypass.cpp" ]]; then
+  echo "[BUILD] Compiling DSpark Auto-Bypass Gate-1 CPU self-test..."
+  g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+    "${PKG_ROOT}/runtime/test_kisn_dspark_autobypass.cpp" \
+    -o "${BUILD_DIR}/test_kisn_dspark_autobypass"
+fi
+
 IFS=',' read -ra DEV_LIST <<< "${GATE1_DEVS}"
 for dev_id in "${DEV_LIST[@]}"; do
   echo "[GATE-1] Running KTR3 + Automaton verification on PCI GPU ${dev_id}..."
@@ -120,7 +136,15 @@ for dev_id in "${DEV_LIST[@]}"; do
     echo "[GATE-1] Running Hardware Bus-Priority verification on PCI GPU ${dev_id}..."
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${dev_id}" "${BUILD_DIR}/test_bus_prio_gate1"
   fi
+  if [[ -x "${BUILD_DIR}/test_ktr3_grouped_gate1" ]]; then
+    echo "[GATE-1] Running Grouped-Expert KTR3 verification on PCI GPU ${dev_id}..."
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${dev_id}" "${BUILD_DIR}/test_ktr3_grouped_gate1"
+  fi
 done
+if [[ -x "${BUILD_DIR}/test_kisn_dspark_autobypass" ]]; then
+  echo "[GATE-1] Running DSpark Auto-Bypass CPU self-test..."
+  "${BUILD_DIR}/test_kisn_dspark_autobypass"
+fi
 
 # 3. 任意: llama-server パッチ適用＆ビルド (sm_70;sm_86 ファットバイナリ＋liburing スタブ自動対応)
 if [[ -n "${LLAMA_SRC}" ]]; then

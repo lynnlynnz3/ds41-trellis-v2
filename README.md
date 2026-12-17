@@ -4,8 +4,10 @@ MIT-licensed CUDA kernels, `llama.cpp` runtime integration, deterministic encode
 
 `KTR3` (**K**ISN **T**rellis **R**ate-allocated **v3**) stores all `384/384` routed experts and all `9/9` neuron blocks per expert (zero neuron pruning) using unified `v=2` Bitshift Trellis (`L=10`, `G=256`, Warp-SOA) with per-block bit widths from `1.00b` to `3.00b`. The same runtime binary natively loads both `KTR3` (`v3`) and `KTR2` (`v2`) packs.
 
-- **Single `1× NVIDIA DGX Spark` (`128 GB` UMA, `GB10`, `sm_121a`)**: **`97.44 GiB`** MoE pack fits completely in unified memory (`Swap = 0 B`, **`0.000 GB` MoE SSD reads**, **`19.95 tok/s`** mean pure-AR decode, **`95.4 tok/s`** mean prefill, **`0.3097 nats`** mean KL / **`0.0854 nats`** median KL vs Official 4-bit MXFP4).
-- **Multi-GPU Expert-Parallel (`sm_70` / `sm_86`, `LLAMA_TRELLIS_EP=1`)**: Verified on `6× V100 16GB + 2× RTX 3090 24GB` (`144 GiB` VRAM, **`35.54 tok/s`** mean / **`41.20 tok/s`** peak, `0.000 GB` SSD with Host-DRAM Engram). Turnkey scripts are also included for `4× V100 32GB + 2× RTX 3090 24GB` (`176 GiB` VRAM) and `4× V100 32GB` (`128 GiB` HBM2).
+- **Single `1× NVIDIA DGX Spark` (`128 GB` UMA, `GB10`, `sm_121a`)**:
+  - **Pure AR (100% Zero-SSD MoE)**: **`97.44 GiB`** MoE pack resident in unified memory (`Swap = 0 B`, **`0.000 GB` MoE SSD reads**, **`19.95 tok/s`** mean decode, **`95.4 tok/s`** mean prefill, **`0.3097 nats`** mean KL / **`0.0854 nats`** median KL vs Official 4-bit MXFP4).
+  - **All-in-One (`KTR3` + Unsloth MIT `DSpark Q8_0` `n_max=4` + Auto-Bypass + BF16 Vision `deepseek41v` + Grouped-Expert Batch)**: **`32.78 tok/s`** Code (`87.5%` accept), **`36.69 tok/s`** Sequence (`96.2%` accept), **`38.03 tok/s`** Vision Chart JSON (`100.0%` accept, `pp 81.1 tok/s`, 4/4 exact), **`18.98 tok/s`** Vision Camera Panel JA (`pp 62.0 tok/s`, exact OCR), **`105.93 tok/s`** 629-tok prefill, `13.81–16.82 tok/s` EN/JA prose (Auto-Bypass), **`Swap = 0 B`** (`4.4 GiB` free, all `384/384` experts unpruned).
+- **Multi-GPU Expert-Parallel (`sm_70` / `sm_86`, `LLAMA_TRELLIS_EP=1`)**: Verified on `6× V100 16GB + 2× RTX 3090 24GB` (`144 GiB` VRAM, **`35.54 tok/s`** mean / **`41.20 tok/s`** peak pure AR, `0.000 GB` SSD with Host-DRAM Engram). Turnkey scripts are also included for `4× V100 32GB + 2× RTX 3090 24GB` (`176 GiB` VRAM) and `4× V100 32GB` (`128 GiB` HBM2).
 
 > **Scope**: This repository ships fixed pre-built 40-layer bitmaps (`configs/`), deterministic encoders (`encoder/`), CUDA kernels (`cuda/`), runtime hooks (`runtime/`), turnkey build/launch scripts (`scripts/`), and raw auditable benchmark JSON logs (`benchmarks/`). All routing statistics and bitmaps in this repository were independently measured on our own hardware under the MIT License. Rate-allocation search tooling is intentionally omitted.
 
@@ -28,7 +30,25 @@ All benchmarks compare strictly against the **Official 4-bit MXFP4 Lossless** `D
 | `4× V100 32GB` (`128 GiB` HBM2) | `KTR3` (`97.44 GiB`) or `KTR2` (`106.79 GiB`) | Same `sm_70` EP + Host-DRAM Engram path | — | — | — | `0.000 GB` (design) | — | Supported target (untested on-site) |
 | `2× DGX Spark` (`256 GB` UMA, `200GbE` QSFP) | `KTR3` (`106.97 GiB` or `97.44 GiB`) | Full Zero-SSD MoE + `~130+ GB` headroom for long context / optional drafter | — | — | — | `0.000 GB` (design) | — | Architecture target (untested on-site) |
 
-*Note on speculative decoding (`DSpark`) on `1× DGX Spark`: With the 64 MiB streaming loader in `kisn_trellis_v3_runtime.cuh`, `97.44 GiB` KTR3 and an `exps-q2k` (`4.79 GiB`) DSpark draft model both load simultaneously with `Swap = 0 B`. However, un-distilled `mtp.*` weights produce only `5.9%` acceptance on the `draft-dspark` path (`10.70 tok/s`), and because MoE verification with `T > 1` tokens activates ~2.4–2.7× more distinct experts per step while pure AR already uses ~77% of GB10's 273 GB/s bandwidth, pure AR (`19.95 tok/s`) is the recommended default on a single DGX Spark.*
+### 1b. Single `1× DGX Spark` All-in-One: `KTR3` + Unsloth MIT `DSpark Q8_0` (`n_max=4`) + Auto-Bypass + BF16 Vision (`deepseek41v`) + Grouped-Expert Batch
+
+Configuration: `LLAMA_TRELLIS_CACHE_GB=88.5`, `LLAMA_TRELLIS_GROUPED_BATCH=1`, `LLAMA_DSPARK_AUTO_BYPASS=1`, `-md dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf` (`7.43 GiB`, MIT), `--mmproj mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` (`0.91 GiB`, MIT), `-ngl 99 -ngld 99 -c 8192 -b 512 -ub 512 -ctk q8_0 -ctv q8_0`. Peak memory: `113 / 117 GiB` (`4.4 GiB` available, **`Swap = 0 B`**). Raw verbatim log: [`benchmarks/bench8_ktr3_dspark_vision_grouped_gb10.json`](benchmarks/bench8_ktr3_dspark_vision_grouped_gb10.json).
+
+| Task | Kind | Prefill (`pp`) | Decode (`tg`) | Draft Accepted (`n_max=4`) | Mean Len | Output Verification |
+|---|---|---:|---:|---:|---:|---|
+| `Code_Python` | Text | `38.8 tok/s` | **`32.78 tok/s`** | `98 / 112` (`87.5%`) | `4.50` | Clean Python `merge_intervals` + docstring |
+| `Sequence_Math` | Text | `54.1 tok/s` | **`36.69 tok/s`** | `100 / 104` (`96.2%`) | `4.85` | Exact 25 Fibonacci numbers + recurrence |
+| `Long_Prefill_512` (`629 tok`) | Text | **`105.93 tok/s`** | `22.36 tok/s` | `9 / 12` (`75.0%`) | `4.00` | Exact answer (`Six routed experts...`) |
+| `EN_Tech` | Text (Auto-Bypass) | `41.3 tok/s` | `16.82 tok/s` | `9 / 24` (`37.5%`, bypassed after warmup) | `2.50` | Exact 4-sentence explanation (0% quality loss) |
+| `JA_Science` | Text (Auto-Bypass) | `34.7 tok/s` | `15.43 tok/s` | `2 / 4` (`50.0%`, JP fast-path + 1 probe) | `3.00` | Accurate 3-sentence Rayleigh explanation |
+| `JA_Chat` | Text (Auto-Bypass) | `34.1 tok/s` | `13.81 tok/s` | `0 / 0` (100% JP fast-path AR) | — | Natural Japanese response |
+| `Vision_Camera_Panel_JA` (`234 tok`) | **BF16 Vision (PNG)** | **`62.01 tok/s`** | **`18.98 tok/s`** | `43 / 80` (`53.8%`, `vision_exempt`) | `3.15` | Exact `GATE B2 \| PLATFORM 3`, `24.5 C`, `10:45 AM`, `ALARM OFF`, `POWER ON`, green `STATUS: NORMAL` |
+| `Vision_Chart_JSON` (`249 tok`) | **BF16 Vision (PNG)** | **`81.09 tok/s`** | **`38.03 tok/s`** | **`20 / 20` (`100.0%`)** | **`5.00`** | Exact `{"cpu": 42, "gpu": 88, "mem": 65, "disk": 31}` |
+
+*Notes*:
+- *Why `JA_Science` / `JA_Chat` run at `13.8–15.4 tok/s` in All-in-One mode vs `19.95 tok/s` in Pure AR mode: co-residing `7.43 GiB` DSpark Q8_0 + `0.91 GiB` BF16 Vision reduces the KTR3 pinned budget from `97.44 GiB` (`100%` Zero-SSD) to `88.5 GiB` (`~9 GiB` cold tail on NVMe). For text-only Japanese workloads where maximum pure-AR speed is preferred, launch without `-md`/`--mmproj` (`CACHE_GB=98.0`, `19.95 tok/s`, `0.000 GB` MoE SSD).*
+- *`LLAMA_DSPARK_AUTO_BYPASS=1` is mathematically lossless (standard rejection sampling): `common_speculative_process()` continues running at `T=1` (`<0.4 ms/tok`) so `ctx_dft`'s 128-token SWA cache stays 100% synchronized across probes and multi-turn switches. Image inputs (`batch.embd != nullptr`) are exempt from Japanese text fast-path bypass so Vision OCR / JSON stays accelerated.*
+- *`LLAMA_TRELLIS_GROUPED_BATCH=1` (opt-in) groups tokens hitting the same expert into `<= 4`-token tiles (`rel_l2 = 1.0e-07` vs CPU FP64, zero register spills) and eliminates the Hybrid LRU 2-token chunk limit across all three runtime paths (Full-Resident GPU grouper, Hybrid LRU multi-wave, Multi-GPU EP).*
 
 ---
 
@@ -60,11 +80,11 @@ python3 benchmarks/eval_kl_top1_lossless_vs_trellis.py \
 
 ### 3. Standalone Gate-1 Numerical Verification (vs CPU FP64)
 
-| Hardware | Kernel Gate-1 `rel_l2` | Full 40L Pipeline Runtime Gate-1 | Bus-Priority Gate-1 (5 checks) |
-|---|---|---|---|
-| **NVIDIA GB10 (`sm_121a`)** | `1.05e-07` | `2.67e-07` (`12.91 ms/tok` GPU-direct) | 5/5 PASS (`max_diff = 0.0e+00`) |
-| **Tesla V100 (`sm_70`)** | `1.04e-07` | `2.51e-07` (`12.37 ms/tok` GPU-direct) | Supported (`sm_70`) |
-| **Multi-GPU EP (`2× 3090 + 2× V100`)** | `2.59e-07` | `2.59e-07` (`8.63 ms/tok` 2-worker EP) | — |
+| Hardware | Kernel Gate-1 `rel_l2` | Grouped-Expert Gate-1 (`G=1..4`) | Full 40L Pipeline Runtime Gate-1 | Bus-Priority / Auto-Bypass Gate-1 |
+|---|---|---|---|---|
+| **NVIDIA GB10 (`sm_121a`)** | `1.05e-07` | **`1.04e-07`** (`0 B` spills; 1L `T=256: 1.81x`, `T=512: 1.97x`) | `2.67e-07` (`12.91 ms/tok` GPU-direct) | Bus-Prio 5/5 PASS (`0.0e+00`) · Auto-Bypass 6/6 PASS |
+| **Tesla V100 (`sm_70`)** | `1.04e-07` | Supported (`sm_70;sm_86`, 30.8 KiB smem) | `2.51e-07` (`12.37 ms/tok` GPU-direct) | Supported (`sm_70`) |
+| **Multi-GPU EP (`2× 3090 + 2× V100`)** | `2.59e-07` | Supported (`LLAMA_TRELLIS_GROUPED_BATCH=1`) | `2.59e-07` (`8.63 ms/tok` 2-worker EP) | — |
 
 ---
 
@@ -83,15 +103,18 @@ python3 benchmarks/eval_kl_top1_lossless_vs_trellis.py \
 │   ├── ds41_vocab_auto_lut.bin                  # Precompiled O(1) GPU vocab flags for opt-in automaton
 │   └── build_ds41_vocab_auto_lut.py             # Deterministic generator for ds41_vocab_auto_lut.bin from GGUF
 ├── cuda/
-│   ├── kisn_trellis_v3_l10.cuh                  # KTR3 per-block mixed-rate (1.00b..3.00b) CUDA GEMV + FWHT
+│   ├── kisn_trellis_v3_l10.cuh                  # KTR3 per-block mixed-rate (1.00b..3.00b) CUDA GEMV + Grouped-Expert GEMM + FWHT
 │   ├── kisn_universal_automaton.cuh             # Opt-in GPU-resident margin/vocab automaton (default OFF)
 │   ├── kisn_trellis_v2_l10.cuh                  # Legacy KTR2 unified v=2 CUDA GEMV
 │   ├── test_ktr3_gate1.cu                       # Standalone KTR3 kernel & automaton Gate-1 verifier
+│   ├── test_ktr3_grouped_gate1.cu               # Standalone Grouped-Expert KTR3 (G=1..4, FullResident & HybridLRU) Gate-1 verifier
 │   ├── test_bus_prio_gate1.cu                   # Standalone P0/P1 bus-priority Gate-1 verifier
 │   └── test_kisn_trellis_v2.cu                  # Legacy KTR2 Gate-1 & PRNG microbenchmark
 ├── runtime/
-│   ├── kisn_trellis_v3_runtime.cuh              # Unified KTR2/KTR3 runtime (64 MiB streaming load, EP, LRU, BUS_PRIO)
+│   ├── kisn_trellis_v3_runtime.cuh              # Unified KTR2/KTR3 runtime (64 MiB stream load, Grouped-Expert, EP, LRU, BUS_PRIO)
 │   ├── kisn_trellis_v2_runtime.cuh              # Compatibility include forwarding to kisn_trellis_v3_runtime.cuh
+│   ├── kisn_dspark_autobypass.h                 # Opt-in lossless DSpark adaptive Pure-AR Auto-Bypass controller
+│   ├── test_kisn_dspark_autobypass.cpp          # Gate-1 CPU unit test (6/6 invariants) for Auto-Bypass
 │   └── test_runtime_roundtrip.cu                # Full-pipeline Gate-1 verifier
 ├── encoder/
 │   ├── ktr3_codec.py                            # KTR3 Warp-SOA codec + CUDA Viterbi L=10 + --reuse-dir support
@@ -101,8 +124,11 @@ python3 benchmarks/eval_kl_top1_lossless_vs_trellis.py \
 ├── scripts/
 │   ├── setup_venv.sh                            # Python venv setup (PyTorch + NumPy)
 │   ├── build_llama_ktr3.sh                      # Idempotent KTR2/KTR3 llama-server patcher & CMake builder
+│   ├── build_autobypass_lib_gb10.py             # Non-destructive Auto-Bypass overlay builder for libllama-common
+│   ├── build_mtmd_deepseek41v_gb10.py           # ABI-safe causal deepseek41v BF16 Vision backport builder for libmtmd
+│   ├── bench_ktr3_dspark_vision_autobypass.py   # End-to-end Text + Long Prefill + Camera/Vision PNG verifier
 │   ├── build_llama_trellis.sh                   # Legacy build script
-│   ├── run_server_dgx_spark.sh                  # 1x DGX Spark (97.44 GiB Zero-SSD, Swap=0 B) launcher
+│   ├── run_server_dgx_spark.sh                  # 1x DGX Spark launcher (Pure AR Zero-SSD or opt-in DSpark + Vision + Grouped)
 │   ├── run_server_ktr3_4xv100_32g_2x3090.sh     # 4x V100 32GB + 2x RTX 3090 (Zero-SSD EP + DRAM Engram) launcher
 │   └── run_server_4x_v100_32gb.sh               # 4x V100 32GB launcher
 └── benchmarks/
@@ -111,6 +137,7 @@ python3 benchmarks/eval_kl_top1_lossless_vs_trellis.py \
     ├── probes48_lossless_ref.json               # Official 4-bit MXFP4 Lossless reference log
     ├── probes48_ktr3_mit_97g_zerossd_gb10.json  # KTR3 97.44 GiB Zero-SSD GB10 48-probe log
     ├── bench6_ktr3_mit_97g_zerossd_gb10.json    # KTR3 97.44 GiB Zero-SSD GB10 6-prompt verbatim log
+    ├── bench8_ktr3_dspark_vision_grouped_gb10.json # KTR3 + DSpark Q8_0 + Auto-Bypass + BF16 Vision + Grouped GB10 log
     ├── probes48_trellis_gb10.json               # KTR2 106.79 GiB GB10 48-probe log
     ├── probes48_trellis_8gpu_ep.json            # KTR2 106.79 GiB 8-GPU EP 48-probe log
     └── ds41_self_routing_counts_100k_mit.json   # Independent 102,368-token MIT multi-domain routing counts

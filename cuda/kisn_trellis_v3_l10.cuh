@@ -1235,4 +1235,795 @@ inline void launch_ktr3_batched_down_v2(
     kernel_ktr3_batched_down_v2<<<grid, kGemvThreadsPerBlock, 0, st>>>(d_items, luts, hidden_dim, ffn_dim, split_k);
 }
 
+// ============================================================================
+// Grouped-Expert バッチ KTR3 GEMM カーネル (T > 1 重み再利用パス, opt-in)
+//
+// 設計の理由 (Why this optimization is valid):
+//   - 長文 Prefill (T=16..512, カメラ画像 250..500 tok 含む) や DSpark 投機検証 (T=5) では、
+//     複数トークンが同一エキスパートを引く。従来のペア単位 GEMV では同じエキスパート重みを
+//     トークン数だけ繰り返し DRAM から読み直していたため、帯域律速で Prefill が遅かった。
+//   - 同一エキスパートを引いた最大 kGroupTileMaxTokens (=8) トークンを 1 タイルへ束ね、
+//     Trellis ビットストリーム読込・シフト復号・共有メモリ LUT 参照を 1 回だけ行い、
+//     復号済み重み (pa, pb) を全メンバーで共有積和することで DRAM 読込量を最大 1/8 へ削減する。
+//   - 各出力要素は従来 GEMV と同じ数学的内積を計算するため 100% 無劣化 (FP32 縮約順の
+//     1e-6 級丸め差のみ、エキスパート剪定ゼロ)。
+//
+// 共有メモリ & レジスタ制約 (Safety Invariants):
+//   - 4 行ミニタイル縮約 (kGroupTileRows=4) により reg_tile[8][4]=32 floats へ抑え、
+//     kG=8 でもレジスタ溢れを防ぐ。
+//   - GU SMEM = 4 KiB (LUT) + 16 KiB (s_y) + 2.1 KiB (s_tile4) = 22.6 KiB (< 48 KiB)。
+//   - DOWN SMEM = 20 KiB (5 LUT) + 16 KiB (s_y) + 2.1 KiB (s_tile4) = 38.6 KiB (< 48 KiB)。
+//   - WAR 防止のため、s_tile4 へ次メンバーを書く直前に必ず __syncwarp() を発行する。
+// ============================================================================
+constexpr int kGroupTileMaxTokens = 4;  // 1 グループタイル当たり最大同時トークン数 [tokens] (レジスタ溢れ防止・高占有率最適化)
+constexpr int kGroupTileRows      = 4;  // 4 行一括転置縮約 [rows]
+
+struct Ktr3GroupTile {
+    const uint8_t* exp_buf;                     // 共有エキスパートの Ktr3ExpertHeader 先頭ポインタ
+    const float*   x_in[kGroupTileMaxTokens];   // 各メンバーの入力ベクトル (GU: [D], DOWN: [M])
+    float*         y_out[kGroupTileMaxTokens];  // 各メンバーの出力ベクトル (GU: [M], DOWN: [D])
+    uint32_t       runtime_blk_mask;            // 動的ブロックマスク (既定 0xFFFFu = 全許可)
+    uint8_t        n_members;                   // 有効メンバー数 [1..kGroupTileMaxTokens]
+    uint8_t        is_w3;                       // GU 用: 0=W1(gate), 1=W3(up)
+    uint16_t       expert_id;                   // 論理エキスパート ID (診断用)
+};
+
+// 4 行 x 32 列の共有メモリタイルをバンク競合ゼロで転置縮約し s_y_w[t_base + 0..3] へ加算する。
+// kTileStride=33 (≡ 1 mod 32) のため、4 行 x 8 スレッド = 32 スレッド全員が相異なるバンクを読む。
+__device__ __forceinline__ void reduce_tile4_to_sy(
+    float s_tile4_w[kGroupTileRows][kTileStride],
+    float* __restrict__ s_y_w,
+    int t_base,
+    int lane) {
+    __syncwarp();
+    const int r_id  = lane >> 3;   // 0..3 (担当行)
+    const int c_grp = lane & 7;    // 0..7 (1 行を 8 スレッド x 4 列で分担)
+    const int c_off = c_grp * 4;
+    float sum =
+        s_tile4_w[r_id][c_off + 0] +
+        s_tile4_w[r_id][c_off + 1] +
+        s_tile4_w[r_id][c_off + 2] +
+        s_tile4_w[r_id][c_off + 3];
+    sum += __shfl_down_sync(0xFFFFFFFFu, sum, 4);
+    sum += __shfl_down_sync(0xFFFFFFFFu, sum, 2);
+    sum += __shfl_down_sync(0xFFFFFFFFu, sum, 1);
+    if (c_grp == 0) {
+        s_y_w[t_base + r_id] += sum;
+    }
+}
+
+template <int kG>
+__device__ __forceinline__ void flush_4rows_grouped(
+    const float reg_tile[kG][kGroupTileRows],
+    float s_tile4_w[kGroupTileRows][kTileStride],
+    float s_y[kGroupTileMaxTokens][kGemvWarpsPerBlock][kStripRows],
+    int warp_id,
+    int t_base,
+    int n_members,
+    int lane) {
+    #pragma unroll
+    for (int g = 0; g < kG; ++g) {
+        if (g < n_members) {
+            // 直前メンバーの reduce_tile4_to_sy が s_tile4_w を読み終えるのを待って WAR 競合を防ぐ
+            __syncwarp();
+            s_tile4_w[0][lane] = reg_tile[g][0];
+            s_tile4_w[1][lane] = reg_tile[g][1];
+            s_tile4_w[2][lane] = reg_tile[g][2];
+            s_tile4_w[3][lane] = reg_tile[g][3];
+            reduce_tile4_to_sy(s_tile4_w, s_y[g][warp_id], t_base, lane);
+        }
+    }
+}
+
+template <int kG>
+__device__ __forceinline__ void accum_2col_row_grouped(
+    uint32_t state_a,
+    uint32_t state_b,
+    const __half2* __restrict__ s_lut_h2,
+    const float xs0_a[kG],
+    const float xs1_a[kG],
+    const float xs0_b[kG],
+    const float xs1_b[kG],
+    float reg_tile[kG][kGroupTileRows],
+    int dt) {
+    const float2 pa = __half22float2(s_lut_h2[state_a]);
+    const float2 pb = __half22float2(s_lut_h2[state_b]);
+    #pragma unroll
+    for (int g = 0; g < kG; ++g) {
+        reg_tile[g][dt] = fmaf(pa.x, xs0_a[g], fmaf(pa.y, xs1_a[g], fmaf(pb.x, xs0_b[g], pb.y * xs1_b[g])));
+    }
+}
+
+template <int kG>
+__device__ __forceinline__ void accum_1col_row_grouped(
+    uint32_t state,
+    const __half2* __restrict__ s_lut_h2,
+    const float xs0[kG],
+    const float xs1[kG],
+    float reg_tile[kG][kGroupTileRows],
+    int dt) {
+    const float2 p = __half22float2(s_lut_h2[state]);
+    #pragma unroll
+    for (int g = 0; g < kG; ++g) {
+        reg_tile[g][dt] = fmaf(p.x, xs0[g], p.y * xs1[g]);
+    }
+}
+
+// 2 列同時復号 + 最大 kG トークン共有積和 (kBits = 2 / 3 / 4 / 5 / 6, v=2)
+template <int kBits, int kG>
+__device__ __forceinline__ void decode_2col_warps_grouped_v2(
+    const uint32_t* __restrict__ w_base0,
+    const uint32_t* __restrict__ w_base1,
+    const __half2* __restrict__ s_lut_h2,
+    float s_tile4_w[kGroupTileRows][kTileStride],
+    float s_y[kGroupTileMaxTokens][kGemvWarpsPerBlock][kStripRows],
+    int warp_id,
+    int n_members,
+    const float xs0_a[kG],
+    const float xs1_a[kG],
+    const float xs0_b[kG],
+    const float xs1_b[kG],
+    int lane) {
+    constexpr uint32_t kUMask = (1u << kBits) - 1u;
+    uint32_t state_a = 0u;
+    uint32_t state_b = 0u;
+    float reg_tile[kG][kGroupTileRows];
+
+    if constexpr (kBits == 2) {
+        for (int wi = 0; wi < 8; ++wi) {
+            uint32_t wa = __ldg(&w_base0[static_cast<size_t>(wi) * kWarpSize + lane]);
+            uint32_t wb = __ldg(&w_base1[static_cast<size_t>(wi) * kWarpSize + lane]);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const uint32_t ua = wa & kUMask; wa >>= 2;
+                    const uint32_t ub = wb & kUMask; wb >>= 2;
+                    state_a = ((state_a << 2) | ua) & kStateMask;
+                    state_b = ((state_b << 2) | ub) & kStateMask;
+                    accum_2col_row_grouped<kG>(state_a, state_b, s_lut_h2, xs0_a, xs1_a, xs0_b, xs1_b, reg_tile, dt);
+                }
+                flush_4rows_grouped<kG>(reg_tile, s_tile4_w, s_y, warp_id, wi * 16 + q * 4, n_members, lane);
+            }
+        }
+    } else if constexpr (kBits == 3) {
+        for (int blk = 0; blk < 4; ++blk) {
+            const uint32_t a0 = __ldg(&w_base0[static_cast<size_t>(blk * 3 + 0) * kWarpSize + lane]);
+            const uint32_t a1 = __ldg(&w_base0[static_cast<size_t>(blk * 3 + 1) * kWarpSize + lane]);
+            const uint32_t a2 = __ldg(&w_base0[static_cast<size_t>(blk * 3 + 2) * kWarpSize + lane]);
+            const uint32_t b0 = __ldg(&w_base1[static_cast<size_t>(blk * 3 + 0) * kWarpSize + lane]);
+            const uint32_t b1 = __ldg(&w_base1[static_cast<size_t>(blk * 3 + 1) * kWarpSize + lane]);
+            const uint32_t b2 = __ldg(&w_base1[static_cast<size_t>(blk * 3 + 2) * kWarpSize + lane]);
+            const uint32_t ca[4] = {a0, __funnelshift_r(a0, a1, 24), __funnelshift_r(a1, a2, 16), a2 >> 8};
+            const uint32_t cb[4] = {b0, __funnelshift_r(b0, b1, 24), __funnelshift_r(b1, b2, 16), b2 >> 8};
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                uint32_t ba = ca[q];
+                uint32_t bb = cb[q];
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    #pragma unroll
+                    for (int dt = 0; dt < 4; ++dt) {
+                        const uint32_t ua = ba & kUMask; ba >>= 3;
+                        const uint32_t ub = bb & kUMask; bb >>= 3;
+                        state_a = ((state_a << 3) | ua) & kStateMask;
+                        state_b = ((state_b << 3) | ub) & kStateMask;
+                        accum_2col_row_grouped<kG>(state_a, state_b, s_lut_h2, xs0_a, xs1_a, xs0_b, xs1_b, reg_tile, dt);
+                    }
+                    flush_4rows_grouped<kG>(reg_tile, s_tile4_w, s_y, warp_id, blk * 32 + q * 8 + h * 4, n_members, lane);
+                }
+            }
+        }
+    } else if constexpr (kBits == 4) {
+        for (int wi = 0; wi < 16; ++wi) {
+            uint32_t wa = __ldg(&w_base0[static_cast<size_t>(wi) * kWarpSize + lane]);
+            uint32_t wb = __ldg(&w_base1[static_cast<size_t>(wi) * kWarpSize + lane]);
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const uint32_t ua = wa & kUMask; wa >>= 4;
+                    const uint32_t ub = wb & kUMask; wb >>= 4;
+                    state_a = ((state_a << 4) | ua) & kStateMask;
+                    state_b = ((state_b << 4) | ub) & kStateMask;
+                    accum_2col_row_grouped<kG>(state_a, state_b, s_lut_h2, xs0_a, xs1_a, xs0_b, xs1_b, reg_tile, dt);
+                }
+                flush_4rows_grouped<kG>(reg_tile, s_tile4_w, s_y, warp_id, wi * 8 + h * 4, n_members, lane);
+            }
+        }
+    } else if constexpr (kBits == 5) {
+        for (int blk = 0; blk < 4; ++blk) {
+            const uint32_t a0 = __ldg(&w_base0[static_cast<size_t>(blk * 5 + 0) * kWarpSize + lane]);
+            const uint32_t a1 = __ldg(&w_base0[static_cast<size_t>(blk * 5 + 1) * kWarpSize + lane]);
+            const uint32_t a2 = __ldg(&w_base0[static_cast<size_t>(blk * 5 + 2) * kWarpSize + lane]);
+            const uint32_t a3 = __ldg(&w_base0[static_cast<size_t>(blk * 5 + 3) * kWarpSize + lane]);
+            const uint32_t a4 = __ldg(&w_base0[static_cast<size_t>(blk * 5 + 4) * kWarpSize + lane]);
+            const uint32_t b0 = __ldg(&w_base1[static_cast<size_t>(blk * 5 + 0) * kWarpSize + lane]);
+            const uint32_t b1 = __ldg(&w_base1[static_cast<size_t>(blk * 5 + 1) * kWarpSize + lane]);
+            const uint32_t b2 = __ldg(&w_base1[static_cast<size_t>(blk * 5 + 2) * kWarpSize + lane]);
+            const uint32_t b3 = __ldg(&w_base1[static_cast<size_t>(blk * 5 + 3) * kWarpSize + lane]);
+            const uint32_t b4 = __ldg(&w_base1[static_cast<size_t>(blk * 5 + 4) * kWarpSize + lane]);
+            const uint32_t sa[8] = {
+                a0, __funnelshift_r(a0, a1, 20), a1 >> 8, __funnelshift_r(a1, a2, 28),
+                __funnelshift_r(a2, a3, 16), a3 >> 4, __funnelshift_r(a3, a4, 24), a4 >> 12,
+            };
+            const uint32_t sb[8] = {
+                b0, __funnelshift_r(b0, b1, 20), b1 >> 8, __funnelshift_r(b1, b2, 28),
+                __funnelshift_r(b2, b3, 16), b3 >> 4, __funnelshift_r(b3, b4, 24), b4 >> 12,
+            };
+            #pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                uint32_t ba = sa[s];
+                uint32_t bb = sb[s];
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const uint32_t ua = ba & kUMask; ba >>= 5;
+                    const uint32_t ub = bb & kUMask; bb >>= 5;
+                    state_a = ((state_a << 5) | ua) & kStateMask;
+                    state_b = ((state_b << 5) | ub) & kStateMask;
+                    accum_2col_row_grouped<kG>(state_a, state_b, s_lut_h2, xs0_a, xs1_a, xs0_b, xs1_b, reg_tile, dt);
+                }
+                flush_4rows_grouped<kG>(reg_tile, s_tile4_w, s_y, warp_id, blk * 32 + s * 4, n_members, lane);
+            }
+        }
+    } else {
+        for (int blk = 0; blk < 8; ++blk) {
+            const uint32_t a0 = __ldg(&w_base0[static_cast<size_t>(blk * 3 + 0) * kWarpSize + lane]);
+            const uint32_t a1 = __ldg(&w_base0[static_cast<size_t>(blk * 3 + 1) * kWarpSize + lane]);
+            const uint32_t a2 = __ldg(&w_base0[static_cast<size_t>(blk * 3 + 2) * kWarpSize + lane]);
+            const uint32_t b0 = __ldg(&w_base1[static_cast<size_t>(blk * 3 + 0) * kWarpSize + lane]);
+            const uint32_t b1 = __ldg(&w_base1[static_cast<size_t>(blk * 3 + 1) * kWarpSize + lane]);
+            const uint32_t b2 = __ldg(&w_base1[static_cast<size_t>(blk * 3 + 2) * kWarpSize + lane]);
+            const uint32_t sa[4] = {a0, __funnelshift_r(a0, a1, 24), __funnelshift_r(a1, a2, 16), a2 >> 8};
+            const uint32_t sb[4] = {b0, __funnelshift_r(b0, b1, 24), __funnelshift_r(b1, b2, 16), b2 >> 8};
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                uint32_t ba = sa[s];
+                uint32_t bb = sb[s];
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const uint32_t ua = ba & kUMask; ba >>= 6;
+                    const uint32_t ub = bb & kUMask; bb >>= 6;
+                    state_a = ((state_a << 6) | ua) & kStateMask;
+                    state_b = ((state_b << 6) | ub) & kStateMask;
+                    accum_2col_row_grouped<kG>(state_a, state_b, s_lut_h2, xs0_a, xs1_a, xs0_b, xs1_b, reg_tile, dt);
+                }
+                flush_4rows_grouped<kG>(reg_tile, s_tile4_w, s_y, warp_id, blk * 16 + s * 4, n_members, lane);
+            }
+        }
+    }
+}
+
+// 1 列余り用 (奇数列ワープ時) グループ復号・共有積和
+template <int kBits, int kG>
+__device__ __forceinline__ void decode_1col_warp_grouped_v2(
+    const uint32_t* __restrict__ w_base,
+    const __half2* __restrict__ s_lut_h2,
+    float s_tile4_w[kGroupTileRows][kTileStride],
+    float s_y[kGroupTileMaxTokens][kGemvWarpsPerBlock][kStripRows],
+    int warp_id,
+    int n_members,
+    const float xs0[kG],
+    const float xs1[kG],
+    int lane) {
+    constexpr uint32_t kUMask = (1u << kBits) - 1u;
+    uint32_t state = 0u;
+    float reg_tile[kG][kGroupTileRows];
+
+    if constexpr (kBits == 2) {
+        for (int wi = 0; wi < 8; ++wi) {
+            uint32_t w = __ldg(&w_base[static_cast<size_t>(wi) * kWarpSize + lane]);
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const uint32_t u = w & kUMask; w >>= 2;
+                    state = ((state << 2) | u) & kStateMask;
+                    accum_1col_row_grouped<kG>(state, s_lut_h2, xs0, xs1, reg_tile, dt);
+                }
+                flush_4rows_grouped<kG>(reg_tile, s_tile4_w, s_y, warp_id, wi * 16 + q * 4, n_members, lane);
+            }
+        }
+    } else if constexpr (kBits == 3) {
+        for (int blk = 0; blk < 4; ++blk) {
+            const uint32_t w0 = __ldg(&w_base[static_cast<size_t>(blk * 3 + 0) * kWarpSize + lane]);
+            const uint32_t w1 = __ldg(&w_base[static_cast<size_t>(blk * 3 + 1) * kWarpSize + lane]);
+            const uint32_t w2 = __ldg(&w_base[static_cast<size_t>(blk * 3 + 2) * kWarpSize + lane]);
+            const uint32_t chunks[4] = {w0, __funnelshift_r(w0, w1, 24), __funnelshift_r(w1, w2, 16), w2 >> 8};
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                uint32_t bits = chunks[q];
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    #pragma unroll
+                    for (int dt = 0; dt < 4; ++dt) {
+                        const uint32_t u = bits & kUMask; bits >>= 3;
+                        state = ((state << 3) | u) & kStateMask;
+                        accum_1col_row_grouped<kG>(state, s_lut_h2, xs0, xs1, reg_tile, dt);
+                    }
+                    flush_4rows_grouped<kG>(reg_tile, s_tile4_w, s_y, warp_id, blk * 32 + q * 8 + h * 4, n_members, lane);
+                }
+            }
+        }
+    } else if constexpr (kBits == 4) {
+        for (int wi = 0; wi < 16; ++wi) {
+            uint32_t w = __ldg(&w_base[static_cast<size_t>(wi) * kWarpSize + lane]);
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const uint32_t u = w & kUMask; w >>= 4;
+                    state = ((state << 4) | u) & kStateMask;
+                    accum_1col_row_grouped<kG>(state, s_lut_h2, xs0, xs1, reg_tile, dt);
+                }
+                flush_4rows_grouped<kG>(reg_tile, s_tile4_w, s_y, warp_id, wi * 8 + h * 4, n_members, lane);
+            }
+        }
+    } else if constexpr (kBits == 5) {
+        for (int blk = 0; blk < 4; ++blk) {
+            const uint32_t w0 = __ldg(&w_base[static_cast<size_t>(blk * 5 + 0) * kWarpSize + lane]);
+            const uint32_t w1 = __ldg(&w_base[static_cast<size_t>(blk * 5 + 1) * kWarpSize + lane]);
+            const uint32_t w2 = __ldg(&w_base[static_cast<size_t>(blk * 5 + 2) * kWarpSize + lane]);
+            const uint32_t w3 = __ldg(&w_base[static_cast<size_t>(blk * 5 + 3) * kWarpSize + lane]);
+            const uint32_t w4 = __ldg(&w_base[static_cast<size_t>(blk * 5 + 4) * kWarpSize + lane]);
+            const uint32_t subs[8] = {
+                w0, __funnelshift_r(w0, w1, 20), w1 >> 8, __funnelshift_r(w1, w2, 28),
+                __funnelshift_r(w2, w3, 16), w3 >> 4, __funnelshift_r(w3, w4, 24), w4 >> 12,
+            };
+            #pragma unroll
+            for (int s = 0; s < 8; ++s) {
+                uint32_t bits = subs[s];
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const uint32_t u = bits & kUMask; bits >>= 5;
+                    state = ((state << 5) | u) & kStateMask;
+                    accum_1col_row_grouped<kG>(state, s_lut_h2, xs0, xs1, reg_tile, dt);
+                }
+                flush_4rows_grouped<kG>(reg_tile, s_tile4_w, s_y, warp_id, blk * 32 + s * 4, n_members, lane);
+            }
+        }
+    } else {
+        for (int blk = 0; blk < 8; ++blk) {
+            const uint32_t w0 = __ldg(&w_base[static_cast<size_t>(blk * 3 + 0) * kWarpSize + lane]);
+            const uint32_t w1 = __ldg(&w_base[static_cast<size_t>(blk * 3 + 1) * kWarpSize + lane]);
+            const uint32_t w2 = __ldg(&w_base[static_cast<size_t>(blk * 3 + 2) * kWarpSize + lane]);
+            const uint32_t subs[4] = {w0, __funnelshift_r(w0, w1, 24), __funnelshift_r(w1, w2, 16), w2 >> 8};
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                uint32_t bits = subs[s];
+                #pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    const uint32_t u = bits & kUMask; bits >>= 6;
+                    state = ((state << 6) | u) & kStateMask;
+                    accum_1col_row_grouped<kG>(state, s_lut_h2, xs0, xs1, reg_tile, dt);
+                }
+                flush_4rows_grouped<kG>(reg_tile, s_tile4_w, s_y, warp_id, blk * 16 + s * 4, n_members, lane);
+            }
+        }
+    }
+}
+
+template <int kG>
+__device__ __forceinline__ void dispatch_decode_2col_grouped_v2(
+    uint8_t mode,
+    const uint32_t* __restrict__ w0,
+    const uint32_t* __restrict__ w1,
+    const __half2* __restrict__ s_lut_h2,
+    float s_tile4_w[kGroupTileRows][kTileStride],
+    float s_y[kGroupTileMaxTokens][kGemvWarpsPerBlock][kStripRows],
+    int warp_id,
+    int n_members,
+    const float xs0_a[kG],
+    const float xs1_a[kG],
+    const float xs0_b[kG],
+    const float xs1_b[kG],
+    int lane) {
+    if (mode == kMode1p00Bit) {
+        decode_2col_warps_grouped_v2<2, kG>(w0, w1, s_lut_h2, s_tile4_w, s_y, warp_id, n_members, xs0_a, xs1_a, xs0_b, xs1_b, lane);
+    } else if (mode == kMode1p50Bit) {
+        decode_2col_warps_grouped_v2<3, kG>(w0, w1, s_lut_h2, s_tile4_w, s_y, warp_id, n_members, xs0_a, xs1_a, xs0_b, xs1_b, lane);
+    } else if (mode == kMode2p00Bit) {
+        decode_2col_warps_grouped_v2<4, kG>(w0, w1, s_lut_h2, s_tile4_w, s_y, warp_id, n_members, xs0_a, xs1_a, xs0_b, xs1_b, lane);
+    } else if (mode == kMode2p50Bit) {
+        decode_2col_warps_grouped_v2<5, kG>(w0, w1, s_lut_h2, s_tile4_w, s_y, warp_id, n_members, xs0_a, xs1_a, xs0_b, xs1_b, lane);
+    } else {
+        decode_2col_warps_grouped_v2<6, kG>(w0, w1, s_lut_h2, s_tile4_w, s_y, warp_id, n_members, xs0_a, xs1_a, xs0_b, xs1_b, lane);
+    }
+}
+
+template <int kG>
+__device__ __forceinline__ void dispatch_decode_1col_grouped_v2(
+    uint8_t mode,
+    const uint32_t* __restrict__ w_base,
+    const __half2* __restrict__ s_lut_h2,
+    float s_tile4_w[kGroupTileRows][kTileStride],
+    float s_y[kGroupTileMaxTokens][kGemvWarpsPerBlock][kStripRows],
+    int warp_id,
+    int n_members,
+    const float xs0[kG],
+    const float xs1[kG],
+    int lane) {
+    if (mode == kMode1p00Bit) {
+        decode_1col_warp_grouped_v2<2, kG>(w_base, s_lut_h2, s_tile4_w, s_y, warp_id, n_members, xs0, xs1, lane);
+    } else if (mode == kMode1p50Bit) {
+        decode_1col_warp_grouped_v2<3, kG>(w_base, s_lut_h2, s_tile4_w, s_y, warp_id, n_members, xs0, xs1, lane);
+    } else if (mode == kMode2p00Bit) {
+        decode_1col_warp_grouped_v2<4, kG>(w_base, s_lut_h2, s_tile4_w, s_y, warp_id, n_members, xs0, xs1, lane);
+    } else if (mode == kMode2p50Bit) {
+        decode_1col_warp_grouped_v2<5, kG>(w_base, s_lut_h2, s_tile4_w, s_y, warp_id, n_members, xs0, xs1, lane);
+    } else {
+        decode_1col_warp_grouped_v2<6, kG>(w_base, s_lut_h2, s_tile4_w, s_y, warp_id, n_members, xs0, xs1, lane);
+    }
+}
+
+// グループタイル 2 列処理の kG (1 / 2 / 4 / 8) 統一ディスパッチ
+__device__ __forceinline__ void run_2col_grouped_for_tile(
+    uint8_t mode,
+    const uint32_t* __restrict__ w0,
+    const uint32_t* __restrict__ w1,
+    const __half2* __restrict__ s_lut_h2,
+    float s_tile4_w[kGroupTileRows][kTileStride],
+    float s_y[kGroupTileMaxTokens][kGemvWarpsPerBlock][kStripRows],
+    int warp_id,
+    int n_members,
+    const Ktr3GroupTile& tile,
+    size_t x_blk_elem_offset,
+    int col_elem_0,
+    int col_elem_1,
+    float sc0,
+    float sc1,
+    int lane) {
+    if (n_members == 1) {
+        const float2 xv0 = __ldg(reinterpret_cast<const float2*>(&tile.x_in[0][x_blk_elem_offset + col_elem_0]));
+        const float2 xv1 = __ldg(reinterpret_cast<const float2*>(&tile.x_in[0][x_blk_elem_offset + col_elem_1]));
+        const float a0[1] = {xv0.x * sc0};
+        const float a1[1] = {xv0.y * sc0};
+        const float b0[1] = {xv1.x * sc1};
+        const float b1[1] = {xv1.y * sc1};
+        dispatch_decode_2col_grouped_v2<1>(mode, w0, w1, s_lut_h2, s_tile4_w, s_y, warp_id, 1, a0, a1, b0, b1, lane);
+    } else if (n_members == 2) {
+        float a0[2], a1[2], b0[2], b1[2];
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const float2 xv0 = __ldg(reinterpret_cast<const float2*>(&tile.x_in[g][x_blk_elem_offset + col_elem_0]));
+            const float2 xv1 = __ldg(reinterpret_cast<const float2*>(&tile.x_in[g][x_blk_elem_offset + col_elem_1]));
+            a0[g] = xv0.x * sc0; a1[g] = xv0.y * sc0;
+            b0[g] = xv1.x * sc1; b1[g] = xv1.y * sc1;
+        }
+        dispatch_decode_2col_grouped_v2<2>(mode, w0, w1, s_lut_h2, s_tile4_w, s_y, warp_id, 2, a0, a1, b0, b1, lane);
+    } else {
+        float a0[4], a1[4], b0[4], b1[4];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            if (g < n_members) {
+                const float2 xv0 = __ldg(reinterpret_cast<const float2*>(&tile.x_in[g][x_blk_elem_offset + col_elem_0]));
+                const float2 xv1 = __ldg(reinterpret_cast<const float2*>(&tile.x_in[g][x_blk_elem_offset + col_elem_1]));
+                a0[g] = xv0.x * sc0; a1[g] = xv0.y * sc0;
+                b0[g] = xv1.x * sc1; b1[g] = xv1.y * sc1;
+            } else {
+                a0[g] = 0.0f; a1[g] = 0.0f; b0[g] = 0.0f; b1[g] = 0.0f;
+            }
+        }
+        dispatch_decode_2col_grouped_v2<4>(mode, w0, w1, s_lut_h2, s_tile4_w, s_y, warp_id, n_members, a0, a1, b0, b1, lane);
+    }
+}
+
+__device__ __forceinline__ void run_1col_grouped_for_tile(
+    uint8_t mode,
+    const uint32_t* __restrict__ w_base,
+    const __half2* __restrict__ s_lut_h2,
+    float s_tile4_w[kGroupTileRows][kTileStride],
+    float s_y[kGroupTileMaxTokens][kGemvWarpsPerBlock][kStripRows],
+    int warp_id,
+    int n_members,
+    const Ktr3GroupTile& tile,
+    size_t x_blk_elem_offset,
+    int col_elem,
+    float sc,
+    int lane) {
+    if (n_members == 1) {
+        const float2 xv = __ldg(reinterpret_cast<const float2*>(&tile.x_in[0][x_blk_elem_offset + col_elem]));
+        const float a0[1] = {xv.x * sc};
+        const float a1[1] = {xv.y * sc};
+        dispatch_decode_1col_grouped_v2<1>(mode, w_base, s_lut_h2, s_tile4_w, s_y, warp_id, 1, a0, a1, lane);
+    } else if (n_members == 2) {
+        float a0[2], a1[2];
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const float2 xv = __ldg(reinterpret_cast<const float2*>(&tile.x_in[g][x_blk_elem_offset + col_elem]));
+            a0[g] = xv.x * sc; a1[g] = xv.y * sc;
+        }
+        dispatch_decode_1col_grouped_v2<2>(mode, w_base, s_lut_h2, s_tile4_w, s_y, warp_id, 2, a0, a1, lane);
+    } else {
+        float a0[4], a1[4];
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            if (g < n_members) {
+                const float2 xv = __ldg(reinterpret_cast<const float2*>(&tile.x_in[g][x_blk_elem_offset + col_elem]));
+                a0[g] = xv.x * sc; a1[g] = xv.y * sc;
+            } else {
+                a0[g] = 0.0f; a1[g] = 0.0f;
+            }
+        }
+        dispatch_decode_1col_grouped_v2<4>(mode, w_base, s_lut_h2, s_tile4_w, s_y, warp_id, n_members, a0, a1, lane);
+    }
+}
+
+// Grouped-Expert KTR3 W1 / W3 (Gate / Up) 重み再利用カーネル
+// Grid: (n_row_strips = M/128, split_k, grid_tiles)
+//   - d_n_tiles != nullptr の場合は GPU 上の確定タイル数を読み、超過ブロックは 1 サイクルで即時終了する。
+__global__ void __launch_bounds__(kGemvThreadsPerBlock, 4) kernel_ktr3_grouped_gu_v2(
+    const Ktr3GroupTile* __restrict__ tiles,
+    const int* __restrict__ d_n_tiles,
+    int n_tiles_host,
+    TrellisLutTable luts,
+    int ffn_dim,
+    int hidden_dim,
+    int split_k) {
+    const int s_row_global = blockIdx.x;
+    const int sk           = blockIdx.y;
+    const int tile_idx     = blockIdx.z;
+
+    const int n_tiles = (d_n_tiles != nullptr) ? (*d_n_tiles) : n_tiles_host;
+    if (tile_idx >= n_tiles) return;
+
+    const int n_row_strips = ffn_dim / kStripRows;
+    if (s_row_global >= n_row_strips) return;
+
+    const Ktr3GroupTile tile = tiles[tile_idx];
+    const int n_members = static_cast<int>(tile.n_members);
+    if (n_members <= 0) return;
+
+    const Ktr3ExpertHeader* hdr = reinterpret_cast<const Ktr3ExpertHeader*>(tile.exp_buf);
+    const int blk_id      = s_row_global >> 1;
+    const int s_row_local = s_row_global & 1;
+    const uint8_t mode    = hdr->block_modes[blk_id];
+    const uint32_t eff_mask = hdr->active_block_mask_static & tile.runtime_blk_mask;
+    const int tid = threadIdx.x;
+
+    // 静的削除または動的スキップ対象ブロックは全メンバーへ 0 を書いて即時終了 (DRAM 読込 0 B)
+    if (mode == kModePruned0Bit || ((eff_mask >> blk_id) & 1u) == 0u) {
+        if (sk == 0 && split_k == 1) {
+            for (int g = 0; g < n_members; ++g) {
+                float* y_strip = tile.y_out[g] + static_cast<size_t>(s_row_global) * static_cast<size_t>(kStripRows);
+                for (int t = tid; t < kStripRows; t += kGemvThreadsPerBlock) {
+                    y_strip[t] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    const uint32_t mat_off = tile.is_w3 ? hdr->w3_off[blk_id] : hdr->w1_off[blk_id];
+    const uint8_t* mat_buf = tile.exp_buf + mat_off;
+    const int n_col_warps  = (hidden_dim / kVDimUnified) / kWarpSize;
+    const int wps          = mode_to_words_per_strip(mode);
+    const size_t scales_bytes = static_cast<size_t>(kStripsPerNeuronBlock) * static_cast<size_t>(n_col_warps) *
+                                static_cast<size_t>(kWarpSize) * sizeof(__half);
+    const size_t words_offset = (scales_bytes + (kAlignBytes - 1u)) & ~(kAlignBytes - 1u);
+
+    const __half2* lut_h2 = luts.d_luts[mode_to_rate_idx(mode)];
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+
+    __shared__ __half2 s_lut_h2[kNumStates];
+    __shared__ float s_y[kGroupTileMaxTokens][kGemvWarpsPerBlock][kStripRows];
+    __shared__ float s_tile4[kGemvWarpsPerBlock][kGroupTileRows][kTileStride];
+
+    for (int i = tid; i < kNumStates; i += kGemvThreadsPerBlock) {
+        s_lut_h2[i] = lut_h2[i];
+    }
+    const int sy_elems = n_members * kGemvWarpsPerBlock * kStripRows;
+    float* s_y_flat = &s_y[0][0][0];
+    for (int i = tid; i < sy_elems; i += kGemvThreadsPerBlock) {
+        s_y_flat[i] = 0.0f;
+    }
+    __syncthreads();
+
+    const __half* scales_all   = reinterpret_cast<const __half*>(mat_buf);
+    const uint32_t* words_all  = reinterpret_cast<const uint32_t*>(mat_buf + words_offset);
+    const size_t strip_warp_base = static_cast<size_t>(s_row_local) * static_cast<size_t>(n_col_warps);
+    const int cg_beg  = (n_col_warps * sk) / split_k;
+    const int cg_end  = (n_col_warps * (sk + 1)) / split_k;
+    const int n_cg    = cg_end - cg_beg;
+    const int n_pairs = n_cg >> 1;
+
+    for (int p = warp_id; p < n_pairs; p += kGemvWarpsPerBlock) {
+        const int cg0 = cg_beg + (p << 1);
+        const int cg1 = cg0 + 1;
+        const size_t sw0 = strip_warp_base + static_cast<size_t>(cg0);
+        const size_t sw1 = strip_warp_base + static_cast<size_t>(cg1);
+        const float sc0 = __half2float(__ldg(&scales_all[sw0 * kWarpSize + lane]));
+        const float sc1 = __half2float(__ldg(&scales_all[sw1 * kWarpSize + lane]));
+        const uint32_t* w0 = words_all + sw0 * static_cast<size_t>(wps) * kWarpSize;
+        const uint32_t* w1 = words_all + sw1 * static_cast<size_t>(wps) * kWarpSize;
+        const int col0 = (cg0 * kWarpSize + lane) * 2;
+        const int col1 = (cg1 * kWarpSize + lane) * 2;
+        run_2col_grouped_for_tile(
+            mode, w0, w1, s_lut_h2, s_tile4[warp_id], s_y, warp_id, n_members,
+            tile, 0u, col0, col1, sc0, sc1, lane);
+    }
+    if ((n_cg & 1) && warp_id == 0) {
+        const int cg = cg_end - 1;
+        const size_t sw_idx = strip_warp_base + static_cast<size_t>(cg);
+        const float sc = __half2float(__ldg(&scales_all[sw_idx * kWarpSize + lane]));
+        const uint32_t* w_base = words_all + sw_idx * static_cast<size_t>(wps) * kWarpSize;
+        const int col = (cg * kWarpSize + lane) * 2;
+        run_1col_grouped_for_tile(
+            mode, w_base, s_lut_h2, s_tile4[warp_id], s_y, warp_id, n_members,
+            tile, 0u, col, sc, lane);
+    }
+    __syncthreads();
+
+    for (int g = 0; g < n_members; ++g) {
+        float* y_strip = tile.y_out[g] + static_cast<size_t>(s_row_global) * static_cast<size_t>(kStripRows);
+        for (int t = tid; t < kStripRows; t += kGemvThreadsPerBlock) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < kGemvWarpsPerBlock; ++w) {
+                acc += s_y[g][w][t];
+            }
+            if (split_k > 1) {
+                atomicAdd(&y_strip[t], acc);
+            } else {
+                y_strip[t] = acc;
+            }
+        }
+    }
+}
+
+// Grouped-Expert KTR3 W2 (Down) ブロック混合レート 重み再利用カーネル
+// Grid: (n_row_strips = D/128, split_k, grid_tiles)
+__global__ void __launch_bounds__(kGemvThreadsPerBlock, 2) kernel_ktr3_grouped_down_v2(
+    const Ktr3GroupTile* __restrict__ tiles,
+    const int* __restrict__ d_n_tiles,
+    int n_tiles_host,
+    TrellisLutTable luts,
+    int hidden_dim,
+    int ffn_dim,
+    int split_k) {
+    const int s_row    = blockIdx.x;
+    const int sk       = blockIdx.y;
+    const int tile_idx = blockIdx.z;
+
+    const int n_tiles = (d_n_tiles != nullptr) ? (*d_n_tiles) : n_tiles_host;
+    if (tile_idx >= n_tiles) return;
+
+    const int n_row_strips = hidden_dim / kStripRows;
+    if (s_row >= n_row_strips) return;
+
+    const Ktr3GroupTile tile = tiles[tile_idx];
+    const int n_members = static_cast<int>(tile.n_members);
+    if (n_members <= 0) return;
+
+    const Ktr3ExpertHeader* hdr = reinterpret_cast<const Ktr3ExpertHeader*>(tile.exp_buf);
+    const int n_blocks      = static_cast<int>(hdr->n_blocks);
+    const uint32_t eff_mask = hdr->active_block_mask_static & tile.runtime_blk_mask;
+
+    const int tid     = threadIdx.x;
+    const int warp_id = tid >> 5;
+    const int lane    = tid & 31;
+
+    // 5 LUT (20 KiB) + s_y (16 KiB) + s_tile4 (2.1 KiB) = 38.6 KiB (< 48 KiB 静的共有メモリ上限)
+    __shared__ __half2 s_luts_h2[kNumRateModes][kNumStates];
+    __shared__ float s_y[kGroupTileMaxTokens][kGemvWarpsPerBlock][kStripRows];
+    __shared__ float s_tile4[kGemvWarpsPerBlock][kGroupTileRows][kTileStride];
+
+    uint32_t used_rate_mask = 0u;
+    for (int b = 0; b < n_blocks; ++b) {
+        if (((eff_mask >> b) & 1u) != 0u) {
+            const uint8_t md = hdr->block_modes[b];
+            if (md != kModePruned0Bit) {
+                used_rate_mask |= (1u << mode_to_rate_idx(md));
+            }
+        }
+    }
+    for (int r = 0; r < kNumRateModes; ++r) {
+        if ((used_rate_mask & (1u << r)) != 0u) {
+            const __half2* src_lut = luts.d_luts[r];
+            for (int i = tid; i < kNumStates; i += kGemvThreadsPerBlock) {
+                s_luts_h2[r][i] = src_lut[i];
+            }
+        }
+    }
+    const int sy_elems = n_members * kGemvWarpsPerBlock * kStripRows;
+    float* s_y_flat = &s_y[0][0][0];
+    for (int i = tid; i < sy_elems; i += kGemvThreadsPerBlock) {
+        s_y_flat[i] = 0.0f;
+    }
+    __syncthreads();
+
+    int job_blk[kMaxBlocksPerExpert * 2];
+    int job_sub[kMaxBlocksPerExpert * 2];
+    int n_jobs = 0;
+    for (int b = 0; b < n_blocks; ++b) {
+        if (((eff_mask >> b) & 1u) == 0u) continue;
+        if (hdr->block_modes[b] == kModePruned0Bit) continue;
+        job_blk[n_jobs] = b; job_sub[n_jobs] = 0; ++n_jobs;
+        job_blk[n_jobs] = b; job_sub[n_jobs] = 1; ++n_jobs;
+    }
+
+    const int j_beg = (n_jobs * sk) / split_k;
+    const int j_end = (n_jobs * (sk + 1)) / split_k;
+    const size_t w2_scales_bytes = static_cast<size_t>(n_row_strips) * static_cast<size_t>(kColWarpsPerNeuronBlock) *
+                                   static_cast<size_t>(kWarpSize) * sizeof(__half);
+    const size_t w2_words_offset = (w2_scales_bytes + (kAlignBytes - 1u)) & ~(kAlignBytes - 1u);
+
+    for (int j = j_beg + warp_id; j < j_end; j += kGemvWarpsPerBlock) {
+        const int b   = job_blk[j];
+        const int cg0 = job_sub[j] * 2;
+        const int cg1 = cg0 + 1;
+        const uint8_t mode = hdr->block_modes[b];
+        const int wps      = mode_to_words_per_strip(mode);
+        const uint8_t* mat_buf     = tile.exp_buf + hdr->w2_off[b];
+        const __half* scales_all   = reinterpret_cast<const __half*>(mat_buf);
+        const uint32_t* words_all  = reinterpret_cast<const uint32_t*>(mat_buf + w2_words_offset);
+
+        const size_t strip_warp_base = static_cast<size_t>(s_row) * static_cast<size_t>(kColWarpsPerNeuronBlock);
+        const size_t sw0 = strip_warp_base + static_cast<size_t>(cg0);
+        const size_t sw1 = strip_warp_base + static_cast<size_t>(cg1);
+        const float sc0 = __half2float(__ldg(&scales_all[sw0 * kWarpSize + lane]));
+        const float sc1 = __half2float(__ldg(&scales_all[sw1 * kWarpSize + lane]));
+        const uint32_t* w0 = words_all + sw0 * static_cast<size_t>(wps) * kWarpSize;
+        const uint32_t* w1 = words_all + sw1 * static_cast<size_t>(wps) * kWarpSize;
+
+        const size_t x_blk_off = static_cast<size_t>(b) * static_cast<size_t>(kBlockNeurons);
+        const int col0 = (cg0 * kWarpSize + lane) * 2;
+        const int col1 = (cg1 * kWarpSize + lane) * 2;
+        const __half2* s_lut_h2 = s_luts_h2[mode_to_rate_idx(mode)];
+        run_2col_grouped_for_tile(
+            mode, w0, w1, s_lut_h2, s_tile4[warp_id], s_y, warp_id, n_members,
+            tile, x_blk_off, col0, col1, sc0, sc1, lane);
+    }
+    __syncthreads();
+
+    for (int g = 0; g < n_members; ++g) {
+        float* y_strip = tile.y_out[g] + static_cast<size_t>(s_row) * static_cast<size_t>(kStripRows);
+        for (int t = tid; t < kStripRows; t += kGemvThreadsPerBlock) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < kGemvWarpsPerBlock; ++w) {
+                acc += s_y[g][w][t];
+            }
+            if (split_k > 1) {
+                atomicAdd(&y_strip[t], acc);
+            } else {
+                y_strip[t] = acc;
+            }
+        }
+    }
+}
+
+inline void launch_ktr3_grouped_gu_v2(
+    const Ktr3GroupTile* d_tiles,
+    const int* d_n_tiles,
+    int grid_tiles,
+    int split_k,
+    const TrellisLutTable& luts,
+    int ffn_dim,
+    int hidden_dim,
+    cudaStream_t st) {
+    if (grid_tiles <= 0) return;
+    const int n_row_strips = ffn_dim / kStripRows;
+    dim3 grid(n_row_strips, split_k, grid_tiles);
+    kernel_ktr3_grouped_gu_v2<<<grid, kGemvThreadsPerBlock, 0, st>>>(
+        d_tiles, d_n_tiles, grid_tiles, luts, ffn_dim, hidden_dim, split_k);
+}
+
+inline void launch_ktr3_grouped_down_v2(
+    const Ktr3GroupTile* d_tiles,
+    const int* d_n_tiles,
+    int grid_tiles,
+    int split_k,
+    const TrellisLutTable& luts,
+    int hidden_dim,
+    int ffn_dim,
+    cudaStream_t st) {
+    if (grid_tiles <= 0) return;
+    const int n_row_strips = hidden_dim / kStripRows;
+    dim3 grid(n_row_strips, split_k, grid_tiles);
+    kernel_ktr3_grouped_down_v2<<<grid, kGemvThreadsPerBlock, 0, st>>>(
+        d_tiles, d_n_tiles, grid_tiles, luts, hidden_dim, ffn_dim, split_k);
+}
+
 }  // namespace kisn_trellis

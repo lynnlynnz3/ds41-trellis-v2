@@ -68,14 +68,39 @@ echo "[BUILD] Compiling Gate-1 KTR3 kernel & automaton test (-arch=sm_121a)..."
 
 echo "[BUILD] Compiling Gate-1 bus-priority runtime test (-arch=sm_121a)..."
 "${NVCC_BIN}" -O3 -std=c++17 -arch=sm_121a --use_fast_math \
+  -Xcompiler "-Wall -Wextra -Werror -pthread" \
   -I"${PKG_ROOT}" \
   "${PKG_ROOT}/cuda/test_bus_prio_gate1.cu" \
   -o "${BUILD_DIR}/test_bus_prio_gate1"
+
+if [[ -f "${PKG_ROOT}/cuda/test_ktr3_grouped_gate1.cu" ]]; then
+  echo "[BUILD] Compiling Gate-1 Grouped-Expert KTR3 test (-arch=sm_121a)..."
+  "${NVCC_BIN}" -O3 -std=c++17 -arch=sm_121a --use_fast_math \
+    -Xcompiler "-Wall -Wextra -Werror -pthread" \
+    -I"${PKG_ROOT}" \
+    "${PKG_ROOT}/cuda/test_ktr3_grouped_gate1.cu" \
+    -o "${BUILD_DIR}/test_ktr3_grouped_gate1"
+fi
+
+if [[ -f "${PKG_ROOT}/runtime/test_kisn_dspark_autobypass.cpp" ]]; then
+  echo "[BUILD] Compiling Gate-1 DSpark Auto-Bypass CPU self-test..."
+  g++ -std=c++17 -O2 -Wall -Wextra -Werror \
+    "${PKG_ROOT}/runtime/test_kisn_dspark_autobypass.cpp" \
+    -o "${BUILD_DIR}/test_kisn_dspark_autobypass"
+fi
 
 echo "[GATE-1] Running KTR3 kernel & automaton verification..."
 "${BUILD_DIR}/test_ktr3_gate1"
 echo "[GATE-1] Running runtime bus-priority verification..."
 "${BUILD_DIR}/test_bus_prio_gate1"
+if [[ -x "${BUILD_DIR}/test_ktr3_grouped_gate1" ]]; then
+  echo "[GATE-1] Running Grouped-Expert KTR3 verification..."
+  "${BUILD_DIR}/test_ktr3_grouped_gate1"
+fi
+if [[ -x "${BUILD_DIR}/test_kisn_dspark_autobypass" ]]; then
+  echo "[GATE-1] Running DSpark Auto-Bypass CPU self-test..."
+  "${BUILD_DIR}/test_kisn_dspark_autobypass"
+fi
 
 # 4. Optional: Patch & build llama-server with opt-in Unified KTR2/KTR3 hook
 if [[ -n "${LLAMA_SRC}" ]]; then

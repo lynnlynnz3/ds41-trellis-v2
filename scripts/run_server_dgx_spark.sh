@@ -43,17 +43,26 @@ export LLAMA_UNIT_GPU_TRELLIS_DIR="${TRELLIS_DIR}"
 export LLAMA_TRELLIS_CACHE_GB="${CACHE_GB}"
 export LLAMA_TRELLIS_NUM_LAYERS=40
 export LLAMA_TRELLIS_AUTOMATON="${LLAMA_TRELLIS_AUTOMATON:-0}"
+export LLAMA_TRELLIS_GROUPED_BATCH="${LLAMA_TRELLIS_GROUPED_BATCH:-0}"
+export LLAMA_DSPARK_AUTO_BYPASS="${LLAMA_DSPARK_AUTO_BYPASS:-0}"
 export LLAMA_TRELLIS_AUTO_VOCAB_LUT="${LLAMA_TRELLIS_AUTO_VOCAB_LUT:-${PKG_ROOT}/configs/ds41_vocab_auto_lut.bin}"
 
 EXTRA_ARGS=(--no-webui)
 if [[ "${ENABLE_WEBUI}" -eq 1 ]]; then
   EXTRA_ARGS=()
 fi
+if [[ -n "${DRAFT_GGUF:-}" ]]; then
+  EXTRA_ARGS+=(-md "${DRAFT_GGUF}" --spec-type draft-dspark --spec-draft-n-max "${DSPARK_N_MAX:-4}" -ngld "${DSPARK_NGLD:-99}")
+fi
+if [[ -n "${MMPROJ_GGUF:-}" ]]; then
+  EXTRA_ARGS+=(--mmproj "${MMPROJ_GGUF}")
+fi
 
 exec "${SERVER_BIN}" \
   -m "${MODEL_GGUF}" \
   -ngl 99 -lm mmap -fit off -nr --no-host \
   -ot _exps=CPU,engram_embd=CPU \
-  -c "${CTX_SIZE}" -b 512 -ub 256 -fa on -np 1 -t 2 -tb 8 \
+  -c "${CTX_SIZE}" -b 512 -ub "${UBATCH_SIZE:-512}" -fa on -np 1 -t 4 -tb 16 \
+  -ctk q8_0 -ctv q8_0 \
   "${EXTRA_ARGS[@]}" --no-warmup --jinja --chat-template-file "${CHAT_TEMPLATE_FILE}" \
   --host "${HOST}" --port "${PORT}"
