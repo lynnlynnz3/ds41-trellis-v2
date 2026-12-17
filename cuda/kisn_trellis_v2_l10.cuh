@@ -710,9 +710,9 @@ __global__ void kernel_trellis_l10_batched_mixed_v2(
     }
 }
 
-inline int choose_trellis_split_k(int n_row_strips, int n_col_warps, int batch_items) {
+inline int choose_trellis_split_k(int n_row_strips, int n_col_warps, int batch_items, int target_blocks = kTargetGridBlocks) {
     const int base_blocks = n_row_strips * batch_items;
-    const int target_split = (kTargetGridBlocks + base_blocks - 1) / base_blocks;
+    const int target_split = (target_blocks + base_blocks - 1) / base_blocks;
     const int max_split = std::max(1, n_col_warps / kGemvWarpsPerBlock);
     return std::max(1, std::min(target_split, max_split));
 }
@@ -748,12 +748,13 @@ inline void launch_trellis_batched_mixed_v2(
     const TrellisLutTable& luts,
     int out_dim,
     int in_dim,
-    cudaStream_t st) {
+    cudaStream_t st,
+    int target_blocks = kTargetGridBlocks) {
     const int n_row_strips = out_dim / kStripRows;
     const int n_col_warps = (in_dim / kVDimUnified) / kWarpSize;
     // バッチが十分大きければ (例: Top-6 W1+W3 = 12*18 = 216 ブロック, Top-6 W2 = 6*40 = 240 ブロック)
     // split_k == 1 となり、cudaMemset も atomicAdd も完全ゼロで動作する!
-    const int split_k = choose_trellis_split_k(n_row_strips, n_col_warps, n_items);
+    const int split_k = choose_trellis_split_k(n_row_strips, n_col_warps, n_items, target_blocks);
     dim3 grid(n_row_strips, split_k, n_items);
     kernel_trellis_l10_batched_mixed_v2<<<grid, kGemvThreadsPerBlock, 0, st>>>(d_items, luts, out_dim, in_dim, split_k);
 }

@@ -3,6 +3,7 @@
 # KISN Unified v=2 Bitshift Trellis `llama-server` ビルドスクリプト
 #   使い方:
 #     ./scripts/build_llama_trellis.sh --src /path/to/llama-src --build ./build-v100 --arch 70
+#     ./scripts/build_llama_trellis.sh --src /path/to/llama-src --build ./build-v100-3090 --arch "70;86"
 #     ./scripts/build_llama_trellis.sh --src /path/to/llama-src --build ./build-gb10 --arch 121a
 set -euo pipefail
 
@@ -44,8 +45,13 @@ if [[ -z "${NVCC_BIN}" ]]; then
   exit 1
 fi
 mkdir -p "${BUILD_DIR}"
-echo "[GATE-1] Compiling standalone unified v=2 kernel test with ${NVCC_BIN}..."
-"${NVCC_BIN}" -O3 -std=c++17 "-arch=sm_${CUDA_ARCH}" --use_fast_math \
+GENCODE_FLAGS=()
+IFS=';' read -ra ARCH_LIST <<< "${CUDA_ARCH}"
+for a in "${ARCH_LIST[@]}"; do
+  GENCODE_FLAGS+=(-gencode "arch=compute_${a%a},code=sm_${a}")
+done
+echo "[GATE-1] Compiling standalone unified v=2 kernel test with ${NVCC_BIN} (${GENCODE_FLAGS[*]})..."
+"${NVCC_BIN}" -O3 -std=c++17 "${GENCODE_FLAGS[@]}" --use_fast_math \
   "${PKG_ROOT}/cuda/test_kisn_trellis_v2.cu" \
   -o "${BUILD_DIR}/test_kisn_trellis_v2"
 
@@ -69,9 +75,10 @@ if "kisn_trellis_rt::is_enabled()" not in txt:
         cudaStream_t st = ctx.stream();
         if (phase == kisn_v6::kPhaseEnd) {
             const ggml_tensor* begin_out = dst->src[0];
-            if (begin_out != nullptr && dst->data != begin_out->data) {
-                KTR_CUDA_CHECK(cudaMemcpyAsync(dst->data, begin_out->data, ggml_nbytes(dst), cudaMemcpyDeviceToDevice, st));
-            }
+            kisn_trellis_rt::finish_layer_end(
+                ctx.device, il,
+                begin_out != nullptr ? begin_out->data : nullptr,
+                dst->data, ggml_nbytes(dst), st);
             return;
         }
         const ggml_tensor* x = dst->src[0];
@@ -83,7 +90,7 @@ if "kisn_trellis_rt::is_enabled()" not in txt:
             static_cast<float*>(dst->data),
             static_cast<int>(ids->ne[1]),
             static_cast<int>(ids->ne[0]),
-            limit, st);
+            limit, st, phase);
         return;
     }
 """
